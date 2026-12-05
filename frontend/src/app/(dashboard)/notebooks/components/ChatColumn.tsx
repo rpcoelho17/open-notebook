@@ -891,11 +891,16 @@ export function ChatColumn({
         let nextPlayTime = activeCtx.currentTime
         let cumAudioSec = 0
 
-        // Streaming word-sync state (maps Gemini Live output_transcript tokens -> DOM words)
+        // Layer 1: Calibrated streaming output_transcript schedule (instant from Word 1)
         const streamTimedWords: Array<{ domIdx: number; audioTimeSec: number }> = []
         let domCursor = 0
         let txPending = ''
-        let lastStampedSec = -0.15
+        let lastStampedEnd = 0
+
+        // Layer 2: Progressive exact acoustic word timings from backend faster-whisper
+        let whisperSchedule: Array<{ domIdx: number; start: number; end: number }> | null = null
+        let whisperCoveredUntilSec = 0
+        let whisperIsFinal = false
 
         const notifySpeechStart = () => {
           if (speechNotified || settled || signal.aborted) return
@@ -970,17 +975,35 @@ export function ChatColumn({
               return
             }
             if (streamStartTime !== null) {
-              const elapsed = activeCtx.currentTime - streamStartTime
+              const rawLatency =
+                (activeCtx.baseLatency || 0) +
+                ((activeCtx as AudioContext & { outputLatency?: number }).outputLatency || 0)
+              const audioLatency = Math.min(0.25, Math.max(0, rawLatency))
+              const elapsed = activeCtx.currentTime - streamStartTime - audioLatency
               if (elapsed >= -0.01) {
                 notifySpeechStart()
                 const activeDom = getActiveDom()
-                if (activeDom && streamTimedWords.length > 0) {
+                if (activeDom) {
                   let activeDomIdx: number | null = null
-                  for (let i = 0; i < streamTimedWords.length; i++) {
-                    if (streamTimedWords[i].audioTimeSec <= elapsed + 0.05) {
-                      activeDomIdx = streamTimedWords[i].domIdx
-                    } else {
-                      break
+                  if (
+                    whisperSchedule &&
+                    whisperSchedule.length > 0 &&
+                    (whisperIsFinal || elapsed <= whisperCoveredUntilSec)
+                  ) {
+                    for (let i = 0; i < whisperSchedule.length; i++) {
+                      if (whisperSchedule[i].start <= elapsed + 0.02) {
+                        activeDomIdx = whisperSchedule[i].domIdx
+                      } else {
+                        break
+                      }
+                    }
+                  } else if (streamTimedWords.length > 0) {
+                    for (let i = 0; i < streamTimedWords.length; i++) {
+                      if (streamTimedWords[i].audioTimeSec <= elapsed + 0.02) {
+                        activeDomIdx = streamTimedWords[i].domIdx
+                      } else {
+                        break
+                      }
                     }
                   }
                   if (activeDomIdx !== null) {
@@ -992,6 +1015,63 @@ export function ChatColumn({
             readAloudRafRef.current = window.requestAnimationFrame(tick)
           }
           readAloudRafRef.current = window.requestAnimationFrame(tick)
+        }
+
+        const applyWhisperTimings = (
+          rawWords: TimedWordEntry[],
+          audioDur: number,
+          isFinal: boolean
+        ) => {
+          if (rawWords.length === 0) return
+          const activeDom = getActiveDom()
+          if (!activeDom || activeDom.words.length === 0) return
+          const domWords = activeDom.words
+
+          let rangeEnd = domWords.length
+          if (!isFinal) {
+            // Partial Pass 1: find how far into the DOM these words reach so we never
+            // stretch a 4-second prefix across the entire remaining message.
+            let cursor = 0
+            let lastMatch = -1
+            for (const w of rawWords) {
+              const target = normalizeWordToken(w.word)
+              if (!target) continue
+              const limit = Math.min(domWords.length, cursor + 12)
+              for (let i = cursor; i < limit; i++) {
+                const cand = domWords[i].norm
+                if (
+                  (target === 'and' && domWords[i].raw === '&') ||
+                  (cand &&
+                    (cand === target ||
+                      (target.length >= 3 && cand.startsWith(target)) ||
+                      (cand.length >= 3 && target.startsWith(cand)) ||
+                      (target.length >= 4 && cand.includes(target))))
+                ) {
+                  lastMatch = i
+                  cursor = i + 1
+                  break
+                }
+              }
+            }
+            if (lastMatch < 0) return
+            rangeEnd = Math.min(domWords.length, lastMatch + 1)
+          }
+
+          const aligned = alignSentenceTimingsToDomRange(
+            rawWords,
+            domWords,
+            0,
+            rangeEnd,
+            audioDur > 0 ? audioDur : cumAudioSec
+          )
+          if (aligned.length > 0) {
+            whisperSchedule = aligned
+            const lastEnd = aligned[aligned.length - 1].end
+            whisperCoveredUntilSec = Math.max(0, Math.min(audioDur || lastEnd, lastEnd) - 0.1)
+            if (isFinal) {
+              whisperIsFinal = true
+            }
+          }
         }
 
         const matchAndStampTokens = (tokens: string[]) => {
@@ -1040,23 +1120,37 @@ export function ChatColumn({
 
           if (matchedIndices.length === 0) return
 
-          const n = matchedIndices.length
-          const anchorEnd = Math.max(cumAudioSec, lastStampedSec + n * 0.14)
-          const approxSpan = Math.min(Math.max(0.18, n * 0.17), Math.max(0.2, cumAudioSec))
-          const spanStart =
-            streamTimedWords.length === 0
-              ? 0
-              : Math.max(lastStampedSec + 0.08, Math.max(0, anchorEnd - approxSpan))
-          const step = n > 1 ? Math.max(0.1, (anchorEnd - spanStart) / n) : 0
+          // Calibrated to Gemini 3.8 Live's empirically measured emission cadence:
+          // Chunk 0 (cumAudioSec ~ 0) spans [0.00s .. 1.30s]; each subsequent 1s chunk
+          // emitted at `cumAudioSec` describes the upcoming window [cumAudioSec + 0.45s .. +1.41s].
+          const isFirstBatch = streamTimedWords.length === 0
+          const windowStart = isFirstBatch
+            ? 0
+            : Math.max(lastStampedEnd, cumAudioSec + 0.45)
+          const targetWindowEnd = isFirstBatch
+            ? Math.max(1.25, matchedIndices.length * 0.36)
+            : Math.max(windowStart + matchedIndices.length * 0.18, cumAudioSec + 1.41)
+          const windowDur = Math.max(0.18, targetWindowEnd - windowStart)
 
-          for (let i = 0; i < n; i++) {
-            const t =
-              streamTimedWords.length === 0 && i === 0
-                ? 0
-                : Math.max(spanStart + i * step, lastStampedSec + 0.08)
+          // Syllable + punctuation weighted distribution inside the chunk window
+          const weights = matchedIndices.map((idx) => {
+            const raw = domWords[idx]?.raw || ''
+            const syllables = (raw.toLowerCase().match(/[aeiouy]+/g) || []).length
+            const pause = /[.!?]["')\]]*$/.test(raw)
+              ? 2.2
+              : /[,;:—–]$/.test(raw)
+              ? 1.3
+              : 0
+            return Math.max(1, syllables * 1.1 + raw.length * 0.1 + pause)
+          })
+          const totalW = weights.reduce((a, b) => a + b, 0)
+          let acc = 0
+          for (let i = 0; i < matchedIndices.length; i++) {
+            const t = windowStart + (acc / totalW) * windowDur
+            acc += weights[i]
             streamTimedWords.push({ domIdx: matchedIndices[i], audioTimeSec: t })
-            lastStampedSec = t
           }
+          lastStampedEnd = windowStart + windowDur
         }
 
         const ingestTranscriptChunk = (chunk: string, flushAll = false) => {
@@ -1139,6 +1233,20 @@ export function ChatColumn({
               ensureRafRunning()
             } else if (msg.type === 'output_transcript' && msg.text) {
               ingestTranscriptChunk(String(msg.text), false)
+              ensureRafRunning()
+            } else if (msg.type === 'word_timings' && Array.isArray(msg.words)) {
+              const rawWords: TimedWordEntry[] = msg.words
+                .filter(
+                  (w: unknown): w is TimedWordEntry =>
+                    Boolean(w) &&
+                    typeof (w as TimedWordEntry).word === 'string' &&
+                    typeof (w as TimedWordEntry).start === 'number'
+                )
+              applyWhisperTimings(
+                rawWords,
+                typeof msg.audio_duration === 'number' ? msg.audio_duration : cumAudioSec,
+                Boolean(msg.is_final)
+              )
               ensureRafRunning()
             } else if (msg.type === 'done') {
               ingestTranscriptChunk('', true)

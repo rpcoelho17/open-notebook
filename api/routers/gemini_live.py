@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import threading
 import urllib.request
 from typing import Dict, List, Optional
 
@@ -638,6 +639,65 @@ async def gemini_live_ws(websocket: WebSocket):
             pass
 
 
+_read_aloud_whisper_lock = threading.Lock()
+_read_aloud_whisper_model = None
+
+
+def _get_read_aloud_whisper_model():
+    """Lazily load and cache faster-whisper tiny.en for in-memory Read Aloud word alignment."""
+    global _read_aloud_whisper_model
+    if _read_aloud_whisper_model is not None:
+        return _read_aloud_whisper_model
+    with _read_aloud_whisper_lock:
+        if _read_aloud_whisper_model is None:
+            from faster_whisper import WhisperModel
+
+            _read_aloud_whisper_model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+    return _read_aloud_whisper_model
+
+
+def _transcribe_pcm24k_word_timings(pcm_bytes: bytes) -> List[Dict[str, object]]:
+    """Run fast in-memory word-level acoustic alignment on 24kHz mono int16 PCM."""
+    if not pcm_bytes or len(pcm_bytes) < 4800:
+        return []
+    try:
+        import numpy as np
+
+        model = _get_read_aloud_whisper_model()
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if len(samples) == 0:
+            return []
+        out_len = int(round(len(samples) * 16000 / 24000))
+        if out_len <= 0:
+            return []
+        x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+        audio16 = np.interp(x_new, x_old, samples).astype(np.float32)
+
+        segs, _ = model.transcribe(
+            audio16,
+            language="en",
+            word_timestamps=True,
+            vad_filter=False,
+        )
+        words: List[Dict[str, object]] = []
+        for seg in segs:
+            for w in seg.words or []:
+                tok = (w.word or "").strip()
+                if tok:
+                    words.append(
+                        {
+                            "word": tok,
+                            "start": float(round(w.start, 3)),
+                            "end": float(round(w.end, 3)),
+                        }
+                    )
+        return words
+    except Exception as exc:
+        logger.debug(f"Read Aloud Whisper alignment skipped: {exc}")
+        return []
+
+
 def _split_read_aloud_segments(text: str, max_chars: int = 1800) -> List[str]:
     """Split very long text into natural segments on sentence boundaries for streaming read-aloud."""
     cleaned = (text or "").strip()
@@ -722,9 +782,70 @@ async def gemini_live_read_aloud_ws(websocket: WebSocket):
 
     client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 
+    # Pre-warm tiny.en in a background thread while Gemini Live performs its handshake
+    # so the first progressive acoustic alignment pass incurs zero model-load latency.
+    prewarm_task = asyncio.create_task(asyncio.to_thread(_get_read_aloud_whisper_model))
+
     try:
         async with client.aio.live.connect(model=DEFAULT_GEMINI_LIVE_MODEL, config=config) as session:
             stop_event = asyncio.Event()
+            ws_send_lock = asyncio.Lock()
+            pcm_buf = bytearray()
+            last_aligned_bytes = 0
+            early_pass_triggered = False
+            align_tasks: List[asyncio.Task] = []
+            debounce_task: Optional[asyncio.Task] = None
+
+            async def send_ws_json(payload: Dict[str, object]):
+                if stop_event.is_set():
+                    return
+                async with ws_send_lock:
+                    if not stop_event.is_set():
+                        await websocket.send_json(payload)
+
+            async def run_alignment(snapshot: bytes, is_final: bool):
+                try:
+                    words = await asyncio.to_thread(_transcribe_pcm24k_word_timings, snapshot)
+                    if words and not stop_event.is_set():
+                        await send_ws_json(
+                            {
+                                "type": "word_timings",
+                                "words": words,
+                                "audio_duration": float(round(len(snapshot) / 48000.0, 3)),
+                                "is_final": is_final,
+                            }
+                        )
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.debug(f"Read Aloud alignment emit error: {exc}")
+
+            def trigger_alignment(is_final: bool):
+                nonlocal last_aligned_bytes
+                if stop_event.is_set():
+                    return
+                cur_len = len(pcm_buf)
+                if cur_len < 9600 or cur_len <= last_aligned_bytes:
+                    return
+                last_aligned_bytes = cur_len
+                snapshot = bytes(pcm_buf)
+                t = asyncio.create_task(run_alignment(snapshot, is_final))
+                align_tasks.append(t)
+
+            def arm_idle_alignment(is_last_segment: bool):
+                nonlocal debounce_task
+                if debounce_task and not debounce_task.done():
+                    debounce_task.cancel()
+
+                async def _wait_and_align():
+                    try:
+                        await asyncio.sleep(0.65)
+                        if not stop_event.is_set():
+                            trigger_alignment(is_final=is_last_segment)
+                    except asyncio.CancelledError:
+                        pass
+
+                debounce_task = asyncio.create_task(_wait_and_align())
 
             async def watch_client_cancel():
                 try:
@@ -742,9 +863,12 @@ async def gemini_live_read_aloud_ws(websocket: WebSocket):
                     stop_event.set()
 
             async def stream_segments():
-                for seg in segments:
+                nonlocal early_pass_triggered
+                total_segments = len(segments)
+                for seg_idx, seg in enumerate(segments):
                     if stop_event.is_set():
                         return
+                    is_last_seg = seg_idx == total_segments - 1
                     await session.send_realtime_input(
                         text=f"Read aloud verbatim without any extra words:\n{seg}"
                     )
@@ -757,7 +881,7 @@ async def gemini_live_read_aloud_ws(websocket: WebSocket):
 
                         out_tx = getattr(sc, "output_transcription", None)
                         if out_tx and getattr(out_tx, "text", None):
-                            await websocket.send_json(
+                            await send_ws_json(
                                 {"type": "output_transcript", "text": out_tx.text}
                             )
 
@@ -767,15 +891,28 @@ async def gemini_live_read_aloud_ws(websocket: WebSocket):
                                 inline = getattr(part, "inline_data", None)
                                 if inline and inline.data:
                                     b64_audio = base64.b64encode(inline.data).decode("ascii")
-                                    await websocket.send_json(
+                                    await send_ws_json(
                                         {"type": "audio", "data": b64_audio}
                                     )
+                                    pcm_buf.extend(inline.data)
+                                    # Pass 1: early acoustic lock once 5.5s of PCM has arrived
+                                    # (~0.75s after audio chunk 1, overlapping Pass 2's arrival with zero gap)
+                                    if not early_pass_triggered and len(pcm_buf) >= int(24000 * 2 * 5.5):
+                                        early_pass_triggered = True
+                                        trigger_alignment(is_final=False)
+                                    # Pass 2: full acoustic lock 0.65s after Gemini's fast burst ends
+                                    arm_idle_alignment(is_last_seg)
 
                         if getattr(sc, "turn_complete", False):
                             break
 
+                if debounce_task and not debounce_task.done():
+                    debounce_task.cancel()
                 if not stop_event.is_set():
-                    await websocket.send_json({"type": "done"})
+                    trigger_alignment(is_final=True)
+                    if align_tasks:
+                        await asyncio.gather(*align_tasks, return_exceptions=True)
+                    await send_ws_json({"type": "done"})
 
             t_cancel = asyncio.create_task(watch_client_cancel())
             t_stream = asyncio.create_task(stream_segments())
@@ -784,7 +921,12 @@ async def gemini_live_read_aloud_ws(websocket: WebSocket):
             )
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            if debounce_task and not debounce_task.done():
+                debounce_task.cancel()
+            for at in align_tasks:
+                if not at.done():
+                    at.cancel()
+            await asyncio.gather(*pending, *align_tasks, return_exceptions=True)
 
             # Surface any exception raised inside stream_segments
             if t_stream in done and not t_stream.cancelled():
@@ -801,4 +943,7 @@ async def gemini_live_read_aloud_ws(websocket: WebSocket):
             await websocket.close(code=1011)
         except Exception:
             pass
+    finally:
+        if not prewarm_task.done():
+            prewarm_task.cancel()
 
