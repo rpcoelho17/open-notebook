@@ -100,14 +100,16 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         const match = /language-(\w+)/.exec(className || '')
         const isBlock = match || String(codeChildren).includes('\n')
         return isBlock ? (
-          <SyntaxHighlighter
-            language={match ? match[1] : 'text'}
-            style={isDark ? darkTheme : lightTheme}
-            PreTag="div"
-            className="text-sm border border-border max-w-full overflow-x-auto"
-          >
-            {String(codeChildren)}
-          </SyntaxHighlighter>
+          <div data-ra-skip="true">
+            <SyntaxHighlighter
+              language={match ? match[1] : 'text'}
+              style={isDark ? darkTheme : lightTheme}
+              PreTag="div"
+              className="text-sm border border-border max-w-full overflow-x-auto"
+            >
+              {String(codeChildren)}
+            </SyntaxHighlighter>
+          </div>
         ) : (
           <code className="bg-border rounded px-1 py-0.5">{codeChildren}</code>
         )

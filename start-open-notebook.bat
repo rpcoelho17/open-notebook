@@ -28,7 +28,7 @@ REM 2. Unified Bridge (port 8088)
 call :is_port_open 8088
 if errorlevel 1 (
     echo [2/5] Starting Unified Bridge ^(:8088^)...
-    start "Open Notebook - Bridge" /min cmd /k "cd /d %ROOT% && %PYTHON% scripts\codex_subscription_bridge.py 8088"
+    start "Open Notebook - Bridge" /min cmd /k "cd /d %ROOT% && set PATH=%VENV_SCRIPTS%;%PATH% && %PYTHON% scripts\codex_subscription_bridge.py 8088"
 ) else (
     echo [2/5] Unified Bridge already running on :8088.
 )

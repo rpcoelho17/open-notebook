@@ -15,6 +15,9 @@ import {
   useVoiceSettingsStore,
   VOICE_ENGINE_OPTIONS,
   GEMINI_SEND_MODE_OPTIONS,
+  GEMINI_LIVE_MODEL_OPTIONS,
+  GEMINI_LIVE_THINKING_OPTIONS,
+  READ_ALOUD_TTS_OPTIONS,
   GEMINI_LIVE_VOICES,
   KOKORO_VOICES,
   VOICE_LLM_OPTIONS,
@@ -39,6 +42,9 @@ export function NotebookSettingsDialog({ open, onOpenChange }: NotebookSettingsD
   const {
     engine,
     geminiSendMode,
+    geminiLiveModel,
+    geminiLiveThinkingLevel,
+    readAloudTts,
     voiceModel,
     reasoningEffort,
     contextWindowTokens,
@@ -46,6 +52,9 @@ export function NotebookSettingsDialog({ open, onOpenChange }: NotebookSettingsD
     kokoroVoice,
     setEngine,
     setGeminiSendMode,
+    setGeminiLiveModel,
+    setGeminiLiveThinkingLevel,
+    setReadAloudTts,
     setVoiceModel,
     setReasoningEffort,
     setContextWindowTokens,
@@ -146,6 +155,65 @@ export function NotebookSettingsDialog({ open, onOpenChange }: NotebookSettingsD
           {/* Voice Picker for the selected engine */}
           {engine === 'gemini-live' ? (
             <div className="space-y-4">
+              {/* Gemini 3.8 Live Model Selector: Fast vs Extended Thinking */}
+              <div className="space-y-2">
+                <Label className="text-xs font-medium text-[#9aa0a6] uppercase tracking-wider flex items-center gap-1.5">
+                  <Cpu className="h-3.5 w-3.5" /> Gemini 3.8 Live Model
+                </Label>
+                <div
+                  role="radiogroup"
+                  aria-label="Gemini 3.8 Live Model"
+                  className="grid grid-cols-2 gap-2"
+                >
+                  {GEMINI_LIVE_MODEL_OPTIONS.map((opt) => {
+                    const active = geminiLiveModel === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => setGeminiLiveModel(opt.id)}
+                        className={`text-left p-2.5 rounded-xl border transition-all ${
+                          active
+                            ? 'bg-[#252830] border-[#8ab4f8]/60 ring-1 ring-[#8ab4f8]/30'
+                            : 'bg-[#141518] border-[#2b2d32] hover:bg-[#22242a]'
+                        }`}
+                      >
+                        <div className="text-xs font-medium text-[#e8eaed]">{opt.label}</div>
+                        <div className="text-[11px] text-[#9aa0a6] mt-0.5 leading-snug">
+                          {opt.description}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+                {geminiLiveModel === 'gemini-3.8-live-extended-thinking' && (
+                  <div className="flex items-center justify-between gap-2 pt-1 px-1">
+                    <span className="text-[11px] text-[#9aa0a6]">Background Thinking Depth</span>
+                    <div className="flex items-center gap-1.5">
+                      {GEMINI_LIVE_THINKING_OPTIONS.map((lvl) => {
+                        const active = geminiLiveThinkingLevel === lvl.id
+                        return (
+                          <button
+                            key={lvl.id}
+                            type="button"
+                            onClick={() => setGeminiLiveThinkingLevel(lvl.id)}
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] border transition-colors ${
+                              active
+                                ? 'bg-[#8ab4f8] text-[#0e0f12] font-medium border-[#8ab4f8]'
+                                : 'bg-[#141518] text-[#c4c7c5] border-[#2f3136] hover:bg-[#25262b]'
+                            }`}
+                          >
+                            {lvl.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Gemini Live Send Mode: Press ↑ to send (default) vs Hands-free */}
               <div className="space-y-2">
                 <Label className="text-xs font-medium text-[#9aa0a6] uppercase tracking-wider flex items-center gap-1.5">
@@ -207,8 +275,8 @@ export function NotebookSettingsDialog({ open, onOpenChange }: NotebookSettingsD
                 {geminiConfigured !== null && (
                   <p className="text-[11px] text-[#9aa0a6]">
                     {geminiConfigured
-                      ? '✓ Gemini API key loaded from server .env (Gemini Live Native Audio ready)'
-                      : '⚠ Add GOOGLE_GEMINI_API or GEMINI_API_KEY to .env to use Gemini Live'}
+                      ? `✓ Gemini API key loaded from server .env (${geminiLiveModel} ready)`
+                      : '⚠ Add GOOGLE_GEMINI_API or GEMINI_API_KEY to .env to use Gemini 3.8 Live'}
                   </p>
                 )}
               </div>
@@ -266,6 +334,43 @@ export function NotebookSettingsDialog({ open, onOpenChange }: NotebookSettingsD
               </div>
             </div>
           )}
+
+          {/* Read Aloud (Speaker Button) Text-to-Speech Engine */}
+          <div className="space-y-2 pt-1 border-t border-[#2b2d32]">
+            <Label className="text-xs font-medium text-[#9aa0a6] uppercase tracking-wider flex items-center gap-1.5 pt-2">
+              <Volume2 className="h-3.5 w-3.5" /> Speaker Button (Read Aloud TTS)
+            </Label>
+            <div
+              role="radiogroup"
+              aria-label="Read Aloud TTS Engine"
+              className="grid grid-cols-2 gap-2"
+            >
+              {READ_ALOUD_TTS_OPTIONS.map((opt) => {
+                const active = readAloudTts === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setReadAloudTts(opt.id)}
+                    className={`text-left p-2.5 rounded-xl border transition-all ${
+                      active
+                        ? 'bg-[#252830] border-[#8ab4f8]/60 ring-1 ring-[#8ab4f8]/30'
+                        : 'bg-[#141518] border-[#2b2d32] hover:bg-[#22242a]'
+                    }`}
+                  >
+                    <div className="text-xs font-medium text-[#e8eaed] leading-tight">
+                      {opt.shortLabel}
+                    </div>
+                    <div className="text-[10.5px] text-[#9aa0a6] mt-1 leading-snug">
+                      {opt.description}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
 
           {/* Chat Model Quick Switcher + Context Window Slider */}
           {chatModels.length > 0 && (

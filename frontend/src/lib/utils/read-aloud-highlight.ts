@@ -2,9 +2,10 @@
  * DOM-level word-by-word karaoke highlighter for existing rendered Markdown chat messages.
  *
  * Wraps visible text-node words inside a container in lightweight `<span data-ra-word>`
- * elements during active Read Aloud playback, highlights/bolds the active word synced to
- * `audio.currentTime` using explicit inline styles (immune to Tailwind purging & prose
- * specificity), and unwraps all spans cleanly on stop/completion so React's DOM stays clean.
+ * elements during active Read Aloud playback, builds exact DOM-indexed speech sentences so
+ * TTS speaks the exact visible text (zero `[source:id]` or code-block drift), highlights
+ * and bolds the active word synced to `audio.currentTime`, and unwraps all spans cleanly on
+ * stop/completion so React's DOM stays clean.
  */
 
 export interface TimedWordEntry {
@@ -17,10 +18,18 @@ export interface DomWordNode {
   el: HTMLSpanElement
   norm: string
   raw: string
+  blockEl: Element | null
+}
+
+export interface DomSpeechSentence {
+  text: string
+  startIdx: number
+  endIdx: number // exclusive
 }
 
 export interface ReadAloudDomHandle {
   words: DomWordNode[]
+  sentences: DomSpeechSentence[]
   isConnected: () => boolean
   highlightIndex: (idx: number | null) => void
   cleanup: () => void
@@ -33,19 +42,30 @@ export function normalizeWordToken(raw: string): string {
 function shouldSkipTextNode(node: Text): boolean {
   const parent = node.parentElement
   if (!parent) return true
-  if (parent.closest('pre, script, style, svg, button, [data-ra-word]')) return true
+  if (
+    parent.closest(
+      'pre, script, style, svg, button, [data-ra-word], [data-ra-skip], a[href^="#ref-"]'
+    )
+  ) {
+    return true
+  }
   return !node.nodeValue || !node.nodeValue.trim()
+}
+
+function findOwningBlock(el: Element | null): Element | null {
+  if (!el) return null
+  return el.closest('p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, dt, dd') || el
 }
 
 function applyActiveStyle(el: HTMLSpanElement) {
   el.setAttribute('data-ra-active', 'true')
   el.style.fontWeight = '700'
   el.style.color = '#ffffff'
-  el.style.backgroundColor = 'rgba(138, 180, 248, 0.24)'
+  el.style.backgroundColor = 'rgba(138, 180, 248, 0.28)'
   el.style.borderRadius = '3px'
   el.style.padding = '0 2px'
   el.style.margin = '0 -2px'
-  el.style.transition = 'background-color 75ms ease, color 75ms ease'
+  el.style.transition = 'background-color 60ms ease, color 60ms ease'
 }
 
 function clearActiveStyle(el: HTMLSpanElement) {
@@ -59,9 +79,63 @@ function clearActiveStyle(el: HTMLSpanElement) {
   el.style.transition = ''
 }
 
+function isSentenceEndToken(raw: string, nextRaw?: string): boolean {
+  if (!/[.!?]["')\]]*$/.test(raw)) return false
+  // Avoid breaking on common abbreviations or decimals/filenames like e.g., i.e., v1.0, api.md
+  if (/^(?:e\.g\.|i\.e\.|etc\.|vs\.|dr\.|mr\.|ms\.|mrs\.|sr\.|jr\.|no\.|\d+\.)$/i.test(raw)) {
+    return false
+  }
+  if (nextRaw && /^[a-z]/.test(nextRaw)) {
+    return false
+  }
+  return true
+}
+
 /**
- * Wrap each word inside `containerEl` with `<span data-ra-word="i">` and return a
- * handle to bold/unbold words and cleanly restore the original DOM afterward.
+ * Group wrapped DOM words into natural, bounded speech sentences carrying exact
+ * `[startIdx, endIdx)` bounds into `words`. Because each sentence maps 1:1 onto its
+ * rendered DOM words, word-sync can never drift across sentences.
+ */
+function buildDomSpeechSentences(words: DomWordNode[]): DomSpeechSentence[] {
+  const sentences: DomSpeechSentence[] = []
+  if (words.length === 0) return sentences
+
+  let segStart = 0
+  let segCharLen = 0
+
+  const flush = (endExclusive: number) => {
+    if (endExclusive <= segStart) return
+    const tokens = words.slice(segStart, endExclusive).map((w) => w.raw)
+    const text = tokens.join(' ').replace(/\s+/g, ' ').trim()
+    // Skip punctuation-only spans (e.g. lone bullet separators or empty brackets)
+    if (/[a-zA-Z0-9]/.test(text)) {
+      sentences.push({ text, startIdx: segStart, endIdx: endExclusive })
+    }
+    segStart = endExclusive
+    segCharLen = 0
+  }
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]
+    const next = words[i + 1]
+    segCharLen += w.raw.length + 1
+
+    const blockChanged = next && next.blockEl !== w.blockEl
+    const sentenceEnded = isSentenceEndToken(w.raw, next?.raw)
+    const longClauseBreak = segCharLen >= 220 && /[,;:—–]$/.test(w.raw)
+    const hardCap = segCharLen >= 300
+
+    if (blockChanged || sentenceEnded || longClauseBreak || hardCap || !next) {
+      flush(i + 1)
+    }
+  }
+
+  return sentences
+}
+
+/**
+ * Wrap each visible word inside `containerEl` with `<span data-ra-word="i">` and return a
+ * handle to bold/unbold words, iterate exact DOM speech sentences, and cleanly restore the DOM.
  */
 export function prepareReadAloudDom(containerEl: HTMLElement): ReadAloudDomHandle {
   const textNodes: Text[] = []
@@ -82,6 +156,7 @@ export function prepareReadAloudDom(containerEl: HTMLElement): ReadAloudDomHandl
     const parts = value.match(/(\s+|\S+)/g)
     if (!parts || parts.length === 0) continue
 
+    const blockEl = findOwningBlock(textNode.parentElement)
     const frag = document.createDocumentFragment()
     for (const part of parts) {
       if (/^\s+$/.test(part)) {
@@ -91,7 +166,7 @@ export function prepareReadAloudDom(containerEl: HTMLElement): ReadAloudDomHandl
         span.setAttribute('data-ra-word', String(words.length))
         span.textContent = part
         const norm = normalizeWordToken(part)
-        words.push({ el: span, norm, raw: part })
+        words.push({ el: span, norm, raw: part, blockEl })
         createdSpans.push(span)
         frag.appendChild(span)
       }
@@ -99,6 +174,7 @@ export function prepareReadAloudDom(containerEl: HTMLElement): ReadAloudDomHandl
     textNode.parentNode?.replaceChild(frag, textNode)
   }
 
+  const sentences = buildDomSpeechSentences(words)
   let activeIdx: number | null = null
 
   const isConnected = () => createdSpans.length > 0 && createdSpans[0].isConnected
@@ -135,7 +211,7 @@ export function prepareReadAloudDom(containerEl: HTMLElement): ReadAloudDomHandl
     })
   }
 
-  return { words, isConnected, highlightIndex, cleanup }
+  return { words, sentences, isConnected, highlightIndex, cleanup }
 }
 
 /**
@@ -150,33 +226,66 @@ export function splitIntoSpeechSentences(cleanText: string): string[] {
   return raw.length > 0 ? raw : cleanText.trim() ? [cleanText.trim()] : []
 }
 
+function buildWeightedFallbackSchedule(
+  domIndices: number[],
+  domWords: DomWordNode[],
+  startTime: number,
+  endTime: number
+): Array<{ domIdx: number; start: number; end: number }> {
+  const dur = endTime - startTime
+  if (domIndices.length === 0 || dur <= 0) return []
+  const weights = domIndices.map((idx) => {
+    const raw = domWords[idx]?.raw || ''
+    const syllables = (raw.toLowerCase().match(/[aeiouy]+/g) || []).length
+    const pause = /[,;:—–]$/.test(raw) ? 1.4 : 0
+    return Math.max(1, syllables * 1.1 + raw.length * 0.1 + pause)
+  })
+  const totalW = weights.reduce((a, b) => a + b, 0)
+  const out: Array<{ domIdx: number; start: number; end: number }> = []
+  let acc = 0
+  for (let i = 0; i < domIndices.length; i++) {
+    const s = startTime + (acc / totalW) * dur
+    acc += weights[i]
+    const e = startTime + (acc / totalW) * dur
+    out.push({ domIdx: domIndices[i], start: s, end: e })
+  }
+  return out
+}
+
 /**
- * Align Whisper word timestamps for one spoken sentence onto sequential DOM word indices.
- * Uses a generous forward lookahead window so punctuation, inline code (`mattpocock/skills`,
- * `GLOSSARY.md`), symbols (`&` -> "and"), and bracketed citations stay tightly locked.
+ * Align Whisper word timestamps for one spoken sentence strictly onto DOM indices
+ * `[rangeStart, rangeEnd)`, interpolating any unmatched gap words smoothly between
+ * matched anchors so every word bolds in tight sync with the audio.
  */
-export function alignSentenceTimingsToDom(
-  sentenceText: string,
+export function alignSentenceTimingsToDomRange(
   whisperWords: TimedWordEntry[],
   domWords: DomWordNode[],
-  cursorStart: number,
+  rangeStart: number,
+  rangeEnd: number,
   fallbackDurationSec: number
-): {
-  schedule: Array<{ domIdx: number; start: number; end: number }>
-  nextCursor: number
-} {
-  const schedule: Array<{ domIdx: number; start: number; end: number }> = []
-  let cursor = cursorStart
+): Array<{ domIdx: number; start: number; end: number }> {
+  const safeStart = Math.max(0, rangeStart)
+  const safeEnd = Math.min(domWords.length, rangeEnd)
+  if (safeEnd <= safeStart) return []
 
-  const findNextDomIdx = (normTarget: string, maxLookahead = 20): number => {
+  const speakableIndices: number[] = []
+  for (let i = safeStart; i < safeEnd; i++) {
+    if (domWords[i].norm || /[a-zA-Z0-9&%]/.test(domWords[i].raw)) {
+      speakableIndices.push(i)
+    }
+  }
+  if (speakableIndices.length === 0) return []
+
+  const anchors: Array<{ domIdx: number; start: number; end: number }> = []
+  let cursor = safeStart
+
+  const findNextDomIdx = (normTarget: string, maxLookahead = 10): number => {
     if (!normTarget) return -1
-    const limit = Math.min(domWords.length, cursor + maxLookahead)
+    const limit = Math.min(safeEnd, cursor + maxLookahead)
     for (let i = cursor; i < limit; i++) {
       const cand = domWords[i].norm
       const raw = domWords[i].raw
-      if (normTarget === 'and' && raw === '&') {
-        return i
-      }
+      if (normTarget === 'and' && raw === '&') return i
       if (!cand) continue
       if (
         cand === normTarget ||
@@ -194,9 +303,9 @@ export function alignSentenceTimingsToDom(
     for (const w of whisperWords) {
       const norm = normalizeWordToken(w.word)
       if (!norm) continue
-      const matchIdx = findNextDomIdx(norm, 20)
+      const matchIdx = findNextDomIdx(norm, 10)
       if (matchIdx !== -1) {
-        schedule.push({ domIdx: matchIdx, start: w.start, end: w.end })
+        anchors.push({ domIdx: matchIdx, start: w.start, end: w.end })
         const matchedFull = domWords[matchIdx].norm
         const isPartialCompound =
           matchedFull.length > norm.length + 2 &&
@@ -205,41 +314,84 @@ export function alignSentenceTimingsToDom(
         cursor = isPartialCompound ? matchIdx : matchIdx + 1
       }
     }
-    if (schedule.length > 0) {
-      const lastDom = schedule[schedule.length - 1].domIdx
-      return { schedule, nextCursor: Math.max(cursor, lastDom + 1) }
-    }
   }
 
-  // Graceful fallback: pace sentence words proportionally across fallbackDurationSec
-  const tokens = sentenceText.trim().split(/\s+/).filter(Boolean)
-  const matchedIndices: number[] = []
-  for (const tok of tokens) {
-    const norm = normalizeWordToken(tok)
-    const idx = findNextDomIdx(norm, 12)
-    if (idx !== -1) {
-      matchedIndices.push(idx)
-      cursor = idx + 1
-    }
-  }
-  if (matchedIndices.length === 0 || fallbackDurationSec <= 0) {
-    return { schedule: [], nextCursor: cursor }
+  const totalDur =
+    fallbackDurationSec > 0
+      ? fallbackDurationSec
+      : anchors.length > 0
+      ? anchors[anchors.length - 1].end
+      : 0
+
+  // If fewer than 25% of DOM words matched Whisper anchors, use syllable-weighted pacing
+  if (anchors.length === 0 || (speakableIndices.length >= 4 && anchors.length < speakableIndices.length * 0.25)) {
+    return buildWeightedFallbackSchedule(
+      speakableIndices,
+      domWords,
+      0,
+      Math.max(0.2, totalDur * 0.94)
+    )
   }
 
-  const weights = matchedIndices.map((idx) => {
-    const raw = domWords[idx]?.raw || ''
-    const syllables = (raw.toLowerCase().match(/[aeiouy]+/g) || []).length
-    const pause = /[,;:—–]$/.test(raw) ? 1.5 : 0
-    return Math.max(1, syllables * 1.1 + raw.length * 0.1 + pause)
-  })
-  const totalW = weights.reduce((a, b) => a + b, 0)
-  const effectiveDur = Math.max(0.2, fallbackDurationSec * 0.92)
-  let acc = 0
-  for (let i = 0; i < matchedIndices.length; i++) {
-    const start = (acc / totalW) * effectiveDur
-    acc += weights[i]
-    const end = (acc / totalW) * effectiveDur
-    schedule.push({ domIdx: matchedIndices[i], start, end })
+  // Fill any gaps between matched Whisper anchors so every visible word highlights smoothly
+  const schedule: Array<{ domIdx: number; start: number; end: number }> = []
+  let prevDomIdx = safeStart - 1
+  let prevTime = 0
+
+  for (const anchor of anchors) {
+    const gapIndices: number[] = []
+    for (let idx = prevDomIdx + 1; idx < anchor.domIdx; idx++) {
+      if (domWords[idx].norm) gapIndices.push(idx)
+    }
+    if (gapIndices.length > 0 && anchor.start > prevTime) {
+      schedule.push(
+        ...buildWeightedFallbackSchedule(gapIndices, domWords, prevTime, anchor.start)
+      )
+    }
+    // Avoid duplicate entry for partial compound tokens
+    if (schedule.length === 0 || schedule[schedule.length - 1].domIdx !== anchor.domIdx) {
+      schedule.push(anchor)
+    } else {
+      schedule[schedule.length - 1].end = Math.max(schedule[schedule.length - 1].end, anchor.end)
+    }
+    prevDomIdx = anchor.domIdx
+    prevTime = Math.max(prevTime, anchor.end)
   }
-  return { schedule, nextCursor: cursor }
+
+  const tailIndices: number[] = []
+  for (let idx = prevDomIdx + 1; idx < safeEnd; idx++) {
+    if (domWords[idx].norm) tailIndices.push(idx)
+  }
+  const tailEnd = Math.max(prevTime + 0.05, totalDur * 0.96)
+  if (tailIndices.length > 0 && tailEnd > prevTime) {
+    schedule.push(...buildWeightedFallbackSchedule(tailIndices, domWords, prevTime, tailEnd))
+  }
+
+  return schedule
+}
+
+/**
+ * Legacy helper retained for fallback alignment when a DOM sentence range isn't available.
+ */
+export function alignSentenceTimingsToDom(
+  sentenceText: string,
+  whisperWords: TimedWordEntry[],
+  domWords: DomWordNode[],
+  cursorStart: number,
+  fallbackDurationSec: number
+): {
+  schedule: Array<{ domIdx: number; start: number; end: number }>
+  nextCursor: number
+} {
+  const tokenCount = Math.max(1, sentenceText.trim().split(/\s+/).filter(Boolean).length)
+  const approxEnd = Math.min(domWords.length, cursorStart + tokenCount + 12)
+  const schedule = alignSentenceTimingsToDomRange(
+    whisperWords,
+    domWords,
+    cursorStart,
+    approxEnd,
+    fallbackDurationSec
+  )
+  const lastDom = schedule.length > 0 ? schedule[schedule.length - 1].domIdx : cursorStart - 1
+  return { schedule, nextCursor: Math.max(cursorStart, lastDom + 1) }
 }

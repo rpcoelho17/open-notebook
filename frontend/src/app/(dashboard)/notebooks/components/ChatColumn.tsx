@@ -19,7 +19,9 @@ import {
 import {
   prepareReadAloudDom,
   alignSentenceTimingsToDom,
+  alignSentenceTimingsToDomRange,
   splitIntoSpeechSentences,
+  normalizeWordToken,
   type ReadAloudDomHandle,
   type TimedWordEntry,
 } from '@/lib/utils/read-aloud-highlight'
@@ -28,6 +30,8 @@ import {
   useVoiceSettingsStore,
   VOICE_ENGINE_OPTIONS,
   GEMINI_SEND_MODE_OPTIONS,
+  GEMINI_LIVE_MODEL_OPTIONS,
+  GEMINI_LIVE_THINKING_OPTIONS,
   REASONING_EFFORT_OPTIONS,
 } from '@/lib/stores/voice-settings-store'
 import { ContextSelections } from '../[id]/page'
@@ -223,6 +227,9 @@ export function ChatColumn({
   const {
     engine,
     geminiSendMode,
+    geminiLiveModel,
+    geminiLiveThinkingLevel,
+    readAloudTts,
     voiceModel,
     reasoningEffort,
     geminiVoice,
@@ -232,6 +239,8 @@ export function ChatColumn({
     webSearchEnabled,
     setEngine,
     setGeminiSendMode,
+    setGeminiLiveModel,
+    setGeminiLiveThinkingLevel,
     setWebSearchEnabled,
     setReasoningEffort,
   } = useVoiceSettingsStore()
@@ -248,7 +257,9 @@ export function ChatColumn({
   const [isTranscribingChunk, setIsTranscribingChunk] = useState(false)
   const [isStreamingVoiceReply, setIsStreamingVoiceReply] = useState(false)
   const [isAiSpeaking, setIsAiSpeaking] = useState(false)
+  const [isReadAloudLoading, setIsReadAloudLoading] = useState(false)
   const [isGeminiThinking, setIsGeminiThinking] = useState(false)
+  const [geminiStatusText, setGeminiStatusText] = useState<string | null>(null)
   const geminiRagModeRef = useRef(false)
   const geminiUserWasSpeakingRef = useRef(false)
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
@@ -301,17 +312,26 @@ export function ChatColumn({
   const ttsAbortRef = useRef<AbortController | null>(null)
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null)
   const ttsAudioUrlRef = useRef<string | null>(null)
+  const readAloudCtxRef = useRef<AudioContext | null>(null)
+  const readAloudSourceRef = useRef<AudioBufferSourceNode | null>(null)
+  const readAloudStreamSourcesRef = useRef<AudioBufferSourceNode[]>([])
+  const readAloudWsRef = useRef<WebSocket | null>(null)
+  const readAloudEndTimerRef = useRef<number | null>(null)
   const readAloudDomRef = useRef<ReadAloudDomHandle | null>(null)
   const readAloudRafRef = useRef<number | null>(null)
 
   const engineRef = useRef(engine)
   const geminiSendModeRef = useRef(geminiSendMode)
+  const geminiLiveModelRef = useRef(geminiLiveModel)
+  const geminiLiveThinkingLevelRef = useRef(geminiLiveThinkingLevel)
+  const readAloudTtsRef = useRef(readAloudTts)
+  const webSearchEnabledRef = useRef(webSearchEnabled)
   const geminiVoiceRef = useRef(geminiVoice)
   const kokoroVoiceRef = useRef(kokoroVoice)
   const edgeVoiceRef = useRef(edgeVoice)
   const voiceModelRef = useRef(resolvedVoiceModel)
 
-  // Gemini Live S2S WebSocket + WebAudio refs
+  // Gemini 3.8 Live S2S WebSocket + WebAudio refs
   const geminiWsRef = useRef<WebSocket | null>(null)
   const geminiMicCtxRef = useRef<AudioContext | null>(null)
   const geminiProcessorRef = useRef<ScriptProcessorNode | null>(null)
@@ -335,6 +355,13 @@ export function ChatColumn({
   const geminiAiSpeakingRef = useRef(false)
   const geminiEchoTailUntilRef = useRef(0)
   const geminiLastVoiceActivityRef = useRef(0)
+  const geminiResumeHandleRef = useRef<string | null>(null)
+  const geminiGoAwayPendingRef = useRef(false)
+  const geminiResumingRef = useRef(false)
+  const geminiInteractionInProgressRef = useRef(false)
+  const geminiPendingToolsRef = useRef(false)
+  const geminiAwaitingToolAnswerRef = useRef(false)
+  const startGeminiLiveSessionRef = useRef<(resumeHandle?: string | null) => void>(() => {})
   const resumeDictationAfterAiRef = useRef<() => void>(() => {})
   const sourceTextCacheRef = useRef<
     Record<string, { title: string; text: string; fullLen: number; isLarge: boolean }>
@@ -347,6 +374,18 @@ export function ChatColumn({
   useEffect(() => {
     geminiSendModeRef.current = geminiSendMode
   }, [geminiSendMode])
+  useEffect(() => {
+    geminiLiveModelRef.current = geminiLiveModel
+  }, [geminiLiveModel])
+  useEffect(() => {
+    geminiLiveThinkingLevelRef.current = geminiLiveThinkingLevel
+  }, [geminiLiveThinkingLevel])
+  useEffect(() => {
+    readAloudTtsRef.current = readAloudTts
+  }, [readAloudTts])
+  useEffect(() => {
+    webSearchEnabledRef.current = webSearchEnabled
+  }, [webSearchEnabled])
   useEffect(() => {
     geminiVoiceRef.current = geminiVoice
   }, [geminiVoice])
@@ -455,9 +494,46 @@ export function ChatColumn({
   // Stop active TTS playback + abort streaming reply cleanly
   const stopVoicePlayback = useCallback(() => {
     clearReadAloudHighlight()
+    if (readAloudEndTimerRef.current !== null) {
+      window.clearTimeout(readAloudEndTimerRef.current)
+      readAloudEndTimerRef.current = null
+    }
+    if (readAloudWsRef.current) {
+      try {
+        if (readAloudWsRef.current.readyState === WebSocket.OPEN) {
+          readAloudWsRef.current.send(JSON.stringify({ type: 'close' }))
+        }
+        readAloudWsRef.current.close()
+      } catch {
+        // ignore
+      }
+      readAloudWsRef.current = null
+    }
+    if (readAloudStreamSourcesRef.current.length > 0) {
+      for (const src of readAloudStreamSourcesRef.current) {
+        try {
+          src.onended = null
+          src.stop()
+          src.disconnect()
+        } catch {
+          // ignore
+        }
+      }
+      readAloudStreamSourcesRef.current = []
+    }
     if (ttsAbortRef.current) {
       ttsAbortRef.current.abort()
       ttsAbortRef.current = null
+    }
+    if (readAloudSourceRef.current) {
+      try {
+        readAloudSourceRef.current.onended = null
+        readAloudSourceRef.current.stop()
+        readAloudSourceRef.current.disconnect()
+      } catch {
+        // ignore
+      }
+      readAloudSourceRef.current = null
     }
     if (ttsAudioRef.current) {
       ttsAudioRef.current.pause()
@@ -472,6 +548,7 @@ export function ChatColumn({
       window.speechSynthesis.cancel()
     }
     setIsAiSpeaking(false)
+    setIsReadAloudLoading(false)
     setIsStreamingVoiceReply(false)
     setReadingId(null)
   }, [clearReadAloudHighlight])
@@ -479,25 +556,39 @@ export function ChatColumn({
   const fetchTtsTimed = useCallback(
     async (
       text: string,
-      signal: AbortSignal
+      signal: AbortSignal,
+      padLeadMs = 0
     ): Promise<{ blob: Blob; duration: number; words: TimedWordEntry[] } | null> => {
       const clean = cleanForSpeech(text)
       if (!clean) return null
-      const provider = 'kokoro'
-      const voice = kokoroVoiceRef.current || 'af_heart'
+      const provider = readAloudTtsRef.current || 'gemini-3.8-live'
+      const isGeminiTts = provider.startsWith('gemini-')
+      const voice = isGeminiTts
+        ? geminiVoiceRef.current || 'Kore'
+        : kokoroVoiceRef.current || 'af_heart'
+      const fallbackVoice = kokoroVoiceRef.current || 'af_heart'
 
-      const res = await fetch(LOCAL_TTS_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider,
-          voice,
-          input: clean,
-          speed: 1.0,
-          include_timings: true,
-        }),
-        signal,
-      })
+      const sendTtsRequest = async (reqProvider: string, reqVoice: string) =>
+        fetch(LOCAL_TTS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: reqProvider,
+            voice: reqVoice,
+            fallback_voice: fallbackVoice,
+            input: clean,
+            speed: 1.0,
+            include_timings: true,
+            pad_lead_ms: padLeadMs,
+          }),
+          signal,
+        })
+
+      let res = await sendTtsRequest(provider, voice)
+      if (!res.ok && isGeminiTts) {
+        // Automatic client-side fallback to Kokoro-82M (e.g. if the bridge wasn't restarted yet)
+        res = await sendTtsRequest('kokoro', fallbackVoice)
+      }
       if (!res.ok) return null
       const ct = res.headers.get('content-type') || ''
       if (ct.includes('application/json')) {
@@ -521,13 +612,133 @@ export function ChatColumn({
   )
 
   const playAudioBlobTimed = useCallback(
-    (
+    async (
       blob: Blob,
       signal: AbortSignal,
       schedule: Array<{ domIdx: number; start: number; end: number }>,
-      onHighlight?: (domIdx: number | null) => void
+      onHighlight?: (domIdx: number | null) => void,
+      onSpeechStart?: () => void
     ): Promise<void> => {
-      return new Promise((resolve) => {
+      if (signal.aborted) return
+
+      const stopRaf = () => {
+        if (readAloudRafRef.current !== null) {
+          window.cancelAnimationFrame(readAloudRafRef.current)
+          readAloudRafRef.current = null
+        }
+      }
+
+      // Prefer a single persistent Web Audio AudioContext so Windows/Bluetooth audio stays
+      // warm across chunks and never clips the first words when playback starts.
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+        if (AudioCtx) {
+          let ctx = readAloudCtxRef.current
+          if (!ctx || ctx.state === 'closed') {
+            ctx = new AudioCtx()
+            readAloudCtxRef.current = ctx
+          }
+          if (ctx.state === 'suspended') {
+            await ctx.resume()
+          }
+          const arrayBuf = await blob.arrayBuffer()
+          if (signal.aborted) return
+          const audioBuf = await ctx.decodeAudioData(arrayBuf.slice(0))
+          if (signal.aborted) return
+
+          await new Promise<void>((resolve) => {
+            if (signal.aborted || !ctx) {
+              resolve()
+              return
+            }
+            const src = ctx.createBufferSource()
+            src.buffer = audioBuf
+            src.connect(ctx.destination)
+            readAloudSourceRef.current = src
+
+            let done = false
+            let speechStarted = false
+            const notifySpeechStart = () => {
+              if (speechStarted || done || signal.aborted) return
+              speechStarted = true
+              onSpeechStart?.()
+            }
+            const leadDelayMs =
+              schedule.length > 0 && schedule[0].start > 0.08
+                ? Math.min(500, Math.round((schedule[0].start - 0.04) * 1000))
+                : 0
+            let startTimer: number | null = null
+
+            const finish = () => {
+              if (done) return
+              done = true
+              if (startTimer !== null) {
+                window.clearTimeout(startTimer)
+                startTimer = null
+              }
+              stopRaf()
+              signal.removeEventListener('abort', onAbort)
+              if (readAloudSourceRef.current === src) {
+                readAloudSourceRef.current = null
+              }
+              try {
+                src.disconnect()
+              } catch {
+                // ignore
+              }
+              resolve()
+            }
+            const onAbort = () => {
+              try {
+                src.onended = null
+                src.stop()
+              } catch {
+                // ignore
+              }
+              finish()
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+            src.onended = finish
+
+            const startedAt = ctx.currentTime
+            src.start(startedAt)
+
+            if (leadDelayMs > 0) {
+              startTimer = window.setTimeout(notifySpeechStart, leadDelayMs)
+            } else {
+              notifySpeechStart()
+            }
+
+            if (schedule.length > 0 && onHighlight) {
+              const tick = () => {
+                if (done || signal.aborted || !ctx) return
+                const t = ctx.currentTime - startedAt
+                let activeDomIdx: number | null = null
+                for (let i = 0; i < schedule.length; i++) {
+                  if (schedule[i].start <= t + 0.03) {
+                    activeDomIdx = schedule[i].domIdx
+                  } else {
+                    break
+                  }
+                }
+                if (activeDomIdx !== null) {
+                  notifySpeechStart()
+                  onHighlight(activeDomIdx)
+                }
+                readAloudRafRef.current = window.requestAnimationFrame(tick)
+              }
+              readAloudRafRef.current = window.requestAnimationFrame(tick)
+            }
+          })
+          return
+        }
+      } catch {
+        // Fall through to HTMLAudioElement fallback
+      }
+
+      await new Promise<void>((resolve) => {
         if (signal.aborted) {
           resolve()
           return
@@ -536,13 +747,6 @@ export function ChatColumn({
         ttsAudioUrlRef.current = url
         const audio = new Audio(url)
         ttsAudioRef.current = audio
-
-        const stopRaf = () => {
-          if (readAloudRafRef.current !== null) {
-            window.cancelAnimationFrame(readAloudRafRef.current)
-            readAloudRafRef.current = null
-          }
-        }
 
         const cleanup = () => {
           stopRaf()
@@ -567,8 +771,7 @@ export function ChatColumn({
         audio.onerror = cleanup
 
         if (schedule.length > 0 && onHighlight) {
-          let rafStarted = false
-          const tick = () => {
+          const syncNow = () => {
             if (signal.aborted || audio.ended) return
             const t = audio.currentTime
             let activeDomIdx: number | null = null
@@ -580,25 +783,410 @@ export function ChatColumn({
               }
             }
             if (activeDomIdx !== null) {
+              onSpeechStart?.()
               onHighlight(activeDomIdx)
             }
+          }
+          const tick = () => {
+            if (signal.aborted || audio.ended) {
+              readAloudRafRef.current = null
+              return
+            }
+            syncNow()
             if (!audio.paused && !audio.ended) {
+              readAloudRafRef.current = window.requestAnimationFrame(tick)
+            } else {
+              readAloudRafRef.current = null
+            }
+          }
+          const ensureLoopRunning = () => {
+            if (signal.aborted || audio.ended) return
+            if (readAloudRafRef.current === null) {
               readAloudRafRef.current = window.requestAnimationFrame(tick)
             }
           }
-          const startLoop = () => {
-            if (rafStarted || signal.aborted || audio.ended) return
-            rafStarted = true
-            stopRaf()
-            tick()
+          audio.onplay = ensureLoopRunning
+          audio.onplaying = ensureLoopRunning
+          audio.ontimeupdate = () => {
+            syncNow()
+            ensureLoopRunning()
           }
-          audio.onplay = startLoop
           audio
             .play()
-            .then(startLoop)
+            .then(() => {
+              onSpeechStart?.()
+              syncNow()
+              ensureLoopRunning()
+            })
             .catch(cleanup)
         } else {
-          audio.play().catch(cleanup)
+          audio
+            .play()
+            .then(() => onSpeechStart?.())
+            .catch(cleanup)
+        }
+      })
+    },
+    []
+  )
+
+  // Low-latency streaming Gemini 3.8 Live Read Aloud over WebSocket:
+  // Plays the exact same Gemini 3.8 Live voice as Live Chat, begins speaking in ~1s
+  // instead of waiting for full-response synthesis + Whisper transcription, warms up the
+  // AudioContext with 350ms silence to prevent clipped first words, flips Connecting ->
+  // Speaking on Word 1, and bolds DOM words live in sync with Web Audio playback.
+  const playGeminiLiveReadAloudStream = useCallback(
+    async (
+      text: string,
+      getActiveDom: () => ReadAloudDomHandle | null,
+      signal: AbortSignal,
+      onSpeechStart?: () => void
+    ): Promise<boolean> => {
+      if (signal.aborted || !text.trim()) return true
+
+      const AudioCtx =
+        typeof window !== 'undefined'
+          ? window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+          : null
+      if (!AudioCtx) return false
+
+      let ctx = readAloudCtxRef.current
+      if (!ctx || ctx.state === 'closed') {
+        ctx = new AudioCtx()
+        readAloudCtxRef.current = ctx
+      }
+      if (ctx.state === 'suspended') {
+        try {
+          await ctx.resume()
+        } catch {
+          // ignore
+        }
+      }
+      if (signal.aborted) return true
+
+      const wsHost =
+        typeof window !== 'undefined' ? window.location.hostname || '127.0.0.1' : '127.0.0.1'
+      const wsProto =
+        typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss' : 'ws'
+      const wsUrl = `${wsProto}://${wsHost}:5055/api/gemini-live/read-aloud`
+      const voice = geminiVoiceRef.current || 'Kore'
+
+      return await new Promise<boolean>((resolve) => {
+        if (signal.aborted || !ctx) {
+          resolve(true)
+          return
+        }
+
+        const activeCtx = ctx
+        const ws = new WebSocket(wsUrl)
+        readAloudWsRef.current = ws
+
+        const WARMUP_PAD_SEC = 0.35
+        let settled = false
+        let receivedAnyAudio = false
+        let speechNotified = false
+        let speechStartTimer: number | null = null
+        let streamStartTime: number | null = null
+        let nextPlayTime = activeCtx.currentTime
+        let cumAudioSec = 0
+
+        // Streaming word-sync state (maps Gemini Live output_transcript tokens -> DOM words)
+        const streamTimedWords: Array<{ domIdx: number; audioTimeSec: number }> = []
+        let domCursor = 0
+        let txPending = ''
+        let lastStampedSec = -0.15
+
+        const notifySpeechStart = () => {
+          if (speechNotified || settled || signal.aborted) return
+          speechNotified = true
+          onSpeechStart?.()
+        }
+
+        const stopRaf = () => {
+          if (readAloudRafRef.current !== null) {
+            window.cancelAnimationFrame(readAloudRafRef.current)
+            readAloudRafRef.current = null
+          }
+        }
+
+        const clearTimers = () => {
+          if (speechStartTimer !== null) {
+            window.clearTimeout(speechStartTimer)
+            speechStartTimer = null
+          }
+          if (readAloudEndTimerRef.current !== null) {
+            window.clearTimeout(readAloudEndTimerRef.current)
+            readAloudEndTimerRef.current = null
+          }
+        }
+
+        const stopAllSources = () => {
+          for (const src of readAloudStreamSourcesRef.current) {
+            try {
+              src.onended = null
+              src.stop()
+              src.disconnect()
+            } catch {
+              // ignore
+            }
+          }
+          readAloudStreamSourcesRef.current = []
+        }
+
+        const finish = (ok: boolean) => {
+          if (settled) return
+          settled = true
+          clearTimers()
+          stopRaf()
+          signal.removeEventListener('abort', onAbort)
+          if (readAloudWsRef.current === ws) {
+            readAloudWsRef.current = null
+          }
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'close' }))
+            }
+            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+              ws.close()
+            }
+          } catch {
+            // ignore
+          }
+          resolve(ok)
+        }
+
+        const onAbort = () => {
+          stopAllSources()
+          finish(true)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+
+        const ensureRafRunning = () => {
+          if (settled || signal.aborted || readAloudRafRef.current !== null) return
+          const tick = () => {
+            if (settled || signal.aborted) {
+              readAloudRafRef.current = null
+              return
+            }
+            if (streamStartTime !== null) {
+              const elapsed = activeCtx.currentTime - streamStartTime
+              if (elapsed >= -0.01) {
+                notifySpeechStart()
+                const activeDom = getActiveDom()
+                if (activeDom && streamTimedWords.length > 0) {
+                  let activeDomIdx: number | null = null
+                  for (let i = 0; i < streamTimedWords.length; i++) {
+                    if (streamTimedWords[i].audioTimeSec <= elapsed + 0.05) {
+                      activeDomIdx = streamTimedWords[i].domIdx
+                    } else {
+                      break
+                    }
+                  }
+                  if (activeDomIdx !== null) {
+                    activeDom.highlightIndex(activeDomIdx)
+                  }
+                }
+              }
+            }
+            readAloudRafRef.current = window.requestAnimationFrame(tick)
+          }
+          readAloudRafRef.current = window.requestAnimationFrame(tick)
+        }
+
+        const matchAndStampTokens = (tokens: string[]) => {
+          if (tokens.length === 0) return
+          const activeDom = getActiveDom()
+          if (!activeDom || activeDom.words.length === 0) return
+          const domWords = activeDom.words
+
+          const findNextDomIdx = (normTarget: string): number => {
+            if (!normTarget) return -1
+            const limit = Math.min(domWords.length, domCursor + 14)
+            for (let i = domCursor; i < limit; i++) {
+              const cand = domWords[i].norm
+              const raw = domWords[i].raw
+              if (normTarget === 'and' && raw === '&') return i
+              if (!cand) continue
+              if (
+                cand === normTarget ||
+                (normTarget.length >= 3 && cand.startsWith(normTarget)) ||
+                (cand.length >= 3 && normTarget.startsWith(cand)) ||
+                (normTarget.length >= 4 && cand.includes(normTarget))
+              ) {
+                return i
+              }
+            }
+            return -1
+          }
+
+          const matchedIndices: number[] = []
+          for (const rawTok of tokens) {
+            const norm = normalizeWordToken(rawTok)
+            if (!norm) continue
+            const idx = findNextDomIdx(norm)
+            if (idx === -1) continue
+            // Smoothly include up to 3 skipped speakable words (e.g. hyphen/slash tokens)
+            if (idx > domCursor && idx - domCursor <= 3) {
+              for (let g = domCursor; g < idx; g++) {
+                if (domWords[g].norm) {
+                  matchedIndices.push(g)
+                }
+              }
+            }
+            matchedIndices.push(idx)
+            domCursor = idx + 1
+          }
+
+          if (matchedIndices.length === 0) return
+
+          const n = matchedIndices.length
+          const anchorEnd = Math.max(cumAudioSec, lastStampedSec + n * 0.14)
+          const approxSpan = Math.min(Math.max(0.18, n * 0.17), Math.max(0.2, cumAudioSec))
+          const spanStart =
+            streamTimedWords.length === 0
+              ? 0
+              : Math.max(lastStampedSec + 0.08, Math.max(0, anchorEnd - approxSpan))
+          const step = n > 1 ? Math.max(0.1, (anchorEnd - spanStart) / n) : 0
+
+          for (let i = 0; i < n; i++) {
+            const t =
+              streamTimedWords.length === 0 && i === 0
+                ? 0
+                : Math.max(spanStart + i * step, lastStampedSec + 0.08)
+            streamTimedWords.push({ domIdx: matchedIndices[i], audioTimeSec: t })
+            lastStampedSec = t
+          }
+        }
+
+        const ingestTranscriptChunk = (chunk: string, flushAll = false) => {
+          txPending += chunk
+          if (flushAll) {
+            const tokens = txPending.trim().split(/\s+/).filter(Boolean)
+            txPending = ''
+            matchAndStampTokens(tokens)
+            return
+          }
+          // Flush all space-terminated words immediately; hold trailing partial word until next chunk
+          const lastSpace = txPending.search(/\s[^\s]*$/)
+          if (lastSpace !== -1) {
+            const ready = txPending.slice(0, lastSpace + 1)
+            txPending = txPending.slice(lastSpace + 1)
+            const tokens = ready.trim().split(/\s+/).filter(Boolean)
+            matchAndStampTokens(tokens)
+          }
+        }
+
+        ws.onopen = () => {
+          if (settled || signal.aborted) return
+          ws.send(JSON.stringify({ text, voice }))
+        }
+
+        ws.onmessage = (event) => {
+          if (settled || signal.aborted) return
+          try {
+            const msg = JSON.parse(String(event.data || '{}'))
+            if (msg.type === 'audio' && msg.data) {
+              const float32 = base64Pcm24kToFloat32(msg.data)
+              if (float32.length === 0) return
+
+              if (!receivedAnyAudio) {
+                receivedAnyAudio = true
+                // Play a 350ms silent warm-up buffer immediately so Windows/Bluetooth audio
+                // wakes cleanly BEFORE Word 1 starts (zero cut-off first syllables).
+                const warmupBuf = activeCtx.createBuffer(
+                  1,
+                  Math.round(24000 * WARMUP_PAD_SEC),
+                  24000
+                )
+                const warmupSrc = activeCtx.createBufferSource()
+                warmupSrc.buffer = warmupBuf
+                warmupSrc.connect(activeCtx.destination)
+                const now = activeCtx.currentTime
+                warmupSrc.start(now)
+                readAloudStreamSourcesRef.current.push(warmupSrc)
+                warmupSrc.onended = () => {
+                  readAloudStreamSourcesRef.current = readAloudStreamSourcesRef.current.filter(
+                    (n) => n !== warmupSrc
+                  )
+                }
+
+                nextPlayTime = now + WARMUP_PAD_SEC
+                streamStartTime = nextPlayTime
+                cumAudioSec = 0
+
+                speechStartTimer = window.setTimeout(() => {
+                  speechStartTimer = null
+                  notifySpeechStart()
+                }, Math.round((WARMUP_PAD_SEC - 0.03) * 1000))
+              }
+
+              const audioBuf = activeCtx.createBuffer(1, float32.length, 24000)
+              audioBuf.getChannelData(0).set(float32)
+              const src = activeCtx.createBufferSource()
+              src.buffer = audioBuf
+              src.connect(activeCtx.destination)
+              const startAt = Math.max(activeCtx.currentTime + 0.01, nextPlayTime)
+              src.start(startAt)
+              nextPlayTime = startAt + audioBuf.duration
+              cumAudioSec += audioBuf.duration
+              readAloudStreamSourcesRef.current.push(src)
+              src.onended = () => {
+                readAloudStreamSourcesRef.current = readAloudStreamSourcesRef.current.filter(
+                  (n) => n !== src
+                )
+              }
+              ensureRafRunning()
+            } else if (msg.type === 'output_transcript' && msg.text) {
+              ingestTranscriptChunk(String(msg.text), false)
+              ensureRafRunning()
+            } else if (msg.type === 'done') {
+              ingestTranscriptChunk('', true)
+              if (!receivedAnyAudio) {
+                finish(false)
+                return
+              }
+              const remainMs = Math.max(80, (nextPlayTime - activeCtx.currentTime) * 1000 + 120)
+              readAloudEndTimerRef.current = window.setTimeout(() => {
+                readAloudEndTimerRef.current = null
+                finish(true)
+              }, remainMs)
+            } else if (msg.type === 'error') {
+              console.warn('Gemini Live Read Aloud stream error:', msg.message)
+              if (!receivedAnyAudio) {
+                finish(false)
+              } else {
+                const remainMs = Math.max(80, (nextPlayTime - activeCtx.currentTime) * 1000 + 120)
+                readAloudEndTimerRef.current = window.setTimeout(() => {
+                  readAloudEndTimerRef.current = null
+                  finish(true)
+                }, remainMs)
+              }
+            }
+          } catch {
+            // ignore malformed event
+          }
+        }
+
+        ws.onerror = () => {
+          if (settled || signal.aborted) return
+          if (!receivedAnyAudio) {
+            finish(false)
+          }
+        }
+
+        ws.onclose = () => {
+          if (settled || signal.aborted) return
+          if (!receivedAnyAudio) {
+            finish(false)
+          } else if (readAloudEndTimerRef.current === null) {
+            ingestTranscriptChunk('', true)
+            const remainMs = Math.max(80, (nextPlayTime - activeCtx.currentTime) * 1000 + 120)
+            readAloudEndTimerRef.current = window.setTimeout(() => {
+              readAloudEndTimerRef.current = null
+              finish(true)
+            }, remainMs)
+          }
         }
       })
     },
@@ -1019,9 +1607,16 @@ export function ChatColumn({
     isRespondingRef.current = false
     geminiRagModeRef.current = false
     geminiUserWasSpeakingRef.current = false
+    geminiInteractionInProgressRef.current = false
+    geminiPendingToolsRef.current = false
+    geminiAwaitingToolAnswerRef.current = false
+    geminiGoAwayPendingRef.current = false
+    geminiResumingRef.current = false
+    geminiResumeHandleRef.current = null
     setVoiceModeActive(false)
     setIsStreamingVoiceReply(false)
     setIsGeminiThinking(false)
+    setGeminiStatusText(null)
     setGeminiConnecting(false)
     stopGeminiLivePlayback()
     stopMicCapture()
@@ -1188,9 +1783,18 @@ export function ChatColumn({
     [sources, contextSelections.sources, notes, notebookId]
   )
 
-  const startGeminiLiveSession = useCallback(async () => {
+  const startGeminiLiveSession = useCallback(async (resumeHandleOverride?: string | null) => {
     const isManualMode = geminiSendModeRef.current === 'manual'
-    setGeminiConnecting(true)
+    const isResume = Boolean(resumeHandleOverride)
+    if (!isResume) {
+      geminiResumeHandleRef.current = null
+      setGeminiConnecting(true)
+    }
+    geminiGoAwayPendingRef.current = false
+    geminiResumingRef.current = false
+    geminiInteractionInProgressRef.current = false
+    geminiPendingToolsRef.current = false
+    geminiAwaitingToolAnswerRef.current = false
     try {
       let handsFreeStream: MediaStream | null = null
       if (!isManualMode) {
@@ -1280,8 +1884,9 @@ This notebook contains ${sourceEntries.length} checked sources (~${totalFullChar
 
 CRITICAL GROUNDING RULES:
 1. If the user's turn includes "TOP VECTOR-RETRIEVED PASSAGES FROM THIS NOTEBOOK", answer directly from those passages and cite the source names.
-2. If the user speaks a question without attached passages (hands-free voice), you MUST call the \`search_notebook\` tool with a focused search query BEFORE answering any factual question about the notebook.
-3. Give clear, thorough, natural spoken answers grounded in the retrieved passages, citing source titles and concrete details.
+2. If the user speaks a question without attached passages (hands-free voice), you MUST call the asynchronous \`search_notebook\` tool with a focused search query BEFORE answering any factual question about the notebook. Because \`search_notebook\` runs asynchronously, you may briefly acknowledge that you are checking the sources and then deliver the grounded answer once the passages arrive.
+3. If \`search_web\` is available and the user asks about current external facts not in the notebook, call \`search_web\` asynchronously.
+4. Give clear, thorough, natural spoken answers grounded in the retrieved passages, citing source titles and concrete details.
 
 SOURCE CATALOG (${sourceEntries.length} checked sources):
 ---
@@ -1311,16 +1916,110 @@ ${noteTitles || 'No notes available.'}
       geminiPlayCtxRef.current = playCtx
       geminiNextPlayTimeRef.current = playCtx.currentTime
 
+      const activeModel = geminiLiveModelRef.current || 'gemini-3.8-live'
+      const activeThinkingLevel = geminiLiveThinkingLevelRef.current || 'low'
+
+      const triggerTransparentResume = () => {
+        const handle = geminiResumeHandleRef.current
+        if (!handle || !voiceActiveRef.current || geminiResumingRef.current) return
+        geminiResumingRef.current = true
+        geminiGoAwayPendingRef.current = false
+        try {
+          if (geminiProcessorRef.current) {
+            geminiProcessorRef.current.disconnect()
+            geminiProcessorRef.current = null
+          }
+          if (geminiMicCtxRef.current && geminiMicCtxRef.current.state !== 'closed') {
+            geminiMicCtxRef.current.close().catch(() => {})
+            geminiMicCtxRef.current = null
+          }
+          if (geminiPlayCtxRef.current && geminiPlayCtxRef.current.state !== 'closed') {
+            geminiPlayCtxRef.current.close().catch(() => {})
+            geminiPlayCtxRef.current = null
+          }
+          if (geminiWsRef.current) {
+            try {
+              if (geminiWsRef.current.readyState === WebSocket.OPEN) {
+                geminiWsRef.current.send(JSON.stringify({ type: 'close' }))
+              }
+              geminiWsRef.current.close()
+            } catch {
+              // ignore
+            }
+            geminiWsRef.current = null
+          }
+        } catch {
+          // ignore
+        }
+        startGeminiLiveSessionRef.current(handle)
+      }
+
+      const finalizeGeminiTurn = () => {
+        setIsGeminiThinking(false)
+        setGeminiStatusText(null)
+        geminiUserWasSpeakingRef.current = false
+        geminiInteractionInProgressRef.current = false
+        geminiPendingToolsRef.current = false
+        geminiAwaitingToolAnswerRef.current = false
+        const audioStillPlaying = Boolean(geminiSpeakingTimerRef.current)
+        const userText = geminiUserBufRef.current.trim()
+        const alreadyCommitted = geminiUserCommittedRef.current
+        const aiText = geminiAiBufRef.current.trim()
+        geminiUserBufRef.current = ''
+        geminiUserCommittedRef.current = false
+        geminiAiBufRef.current = ''
+        if (!isManualMode) {
+          setInput('')
+        }
+
+        // Persist to DB immediately so the turn is never lost
+        if (aiText) {
+          void persistVoiceTurnToDb(userText || '(Voice message)', aiText)
+        }
+
+        if (audioStillPlaying && aiText) {
+          // Keep sequential word-by-word reveal running in sync until the audio finishes!
+          geminiPendingCommitRef.current = { userText, alreadyCommitted, aiText }
+          startGeminiRevealLoop()
+        } else {
+          geminiAiSpeakingRef.current = false
+          geminiEchoTailUntilRef.current = Date.now() + 700
+          geminiLastVoiceActivityRef.current = 0
+          if (isManualMode) {
+            isRespondingRef.current = false
+            setIsStreamingVoiceReply(false)
+            if (voiceActiveRef.current) {
+              resumeDictationAfterAiRef.current()
+            }
+          } else if (voiceActiveRef.current && mediaStreamRef.current) {
+            mediaStreamRef.current.getAudioTracks().forEach((t) => {
+              t.enabled = true
+            })
+          }
+          setIsStreamingVoiceReply(false)
+          geminiPendingCommitRef.current = aiText
+            ? { userText, alreadyCommitted, aiText }
+            : null
+          flushPendingGeminiReveal()
+          if (geminiGoAwayPendingRef.current && geminiResumeHandleRef.current) {
+            triggerTransparentResume()
+          }
+        }
+      }
+
       ws.onopen = () => {
         ws.send(
           JSON.stringify({
             type: 'setup',
-            model: 'gemini-2.5-flash-native-audio-latest',
+            model: activeModel,
+            thinking_level: activeThinkingLevel,
             voice: geminiVoiceRef.current || 'Kore',
             system_instruction: systemInstruction,
             enable_rag_tool: useRagMode,
+            enable_web_search: webSearchEnabledRef.current,
             notebook_id: notebookId,
             allowed_parent_ids: allowedParentIds,
+            resume_handle: resumeHandleOverride || null,
           })
         )
       }
@@ -1332,11 +2031,13 @@ ${noteTitles || 'No notes available.'}
             setGeminiConnecting(false)
             if (isManualMode) {
               // Press ↑ to send mode: dictate into the chat box (user reviews/edits and presses ↑)
-              void startInlineVoiceMode()
+              if (!isResume) {
+                void startInlineVoiceMode()
+              }
             } else if (handsFreeStream) {
               voiceActiveRef.current = true
               setVoiceModeActive(true)
-              // Hands-free mode: stream 16kHz PCM mic audio directly to Gemini Live
+              // Hands-free mode: stream 16kHz PCM mic audio directly to Gemini 3.8 Live
               const micCtx = new AudioCtx()
               geminiMicCtxRef.current = micCtx
               const micSrc = micCtx.createMediaStreamSource(handsFreeStream)
@@ -1367,9 +2068,15 @@ ${noteTitles || 'No notes available.'}
                   ws.send(JSON.stringify({ type: 'audio', data: b64 }))
                 } else if (geminiUserWasSpeakingRef.current) {
                   geminiUserWasSpeakingRef.current = false
-                  // User finished speaking — immediately show "Thinking..." while RAG/LLM runs
+                  // Hybrid VAD: signal end of speech stream immediately for lower latency
+                  ws.send(JSON.stringify({ type: 'audio_stream_end' }))
                   if (geminiUserBufRef.current.trim()) {
                     setIsGeminiThinking(true)
+                    setGeminiStatusText(
+                      activeModel === 'gemini-3.8-live-extended-thinking'
+                        ? 'Thinking deeply...'
+                        : 'Thinking...'
+                    )
                   }
                 }
               }
@@ -1377,9 +2084,57 @@ ${noteTitles || 'No notes available.'}
               micSrc.connect(processor)
               processor.connect(micCtx.destination)
             }
+          } else if (msg.type === 'session_resumption' && msg.handle) {
+            geminiResumeHandleRef.current = String(msg.handle)
+          } else if (msg.type === 'go_away') {
+            geminiGoAwayPendingRef.current = true
+            if (
+              !geminiAiSpeakingRef.current &&
+              !geminiInteractionInProgressRef.current &&
+              !geminiPendingToolsRef.current &&
+              !isRespondingRef.current
+            ) {
+              triggerTransparentResume()
+            }
           } else if (msg.type === 'status') {
             if (msg.status === 'searching_sources') {
+              geminiPendingToolsRef.current = true
+              geminiAwaitingToolAnswerRef.current = true
               setIsGeminiThinking(true)
+              setGeminiStatusText('Searching notebook sources...')
+            } else if (msg.status === 'searching_web') {
+              geminiPendingToolsRef.current = true
+              geminiAwaitingToolAnswerRef.current = true
+              setIsGeminiThinking(true)
+              setGeminiStatusText('Searching the web...')
+            } else if (msg.status === 'idle') {
+              geminiPendingToolsRef.current = false
+              if (geminiInteractionInProgressRef.current) {
+                setGeminiStatusText('Thinking deeply...')
+              } else if (geminiAwaitingToolAnswerRef.current) {
+                setGeminiStatusText('Thinking...')
+              }
+            }
+          } else if (msg.type === 'interaction_status') {
+            if (msg.status === 'IN_PROGRESS') {
+              geminiInteractionInProgressRef.current = true
+              if (!geminiAiSpeakingRef.current) {
+                setIsGeminiThinking(true)
+                if (!geminiPendingToolsRef.current) {
+                  setGeminiStatusText('Thinking deeply...')
+                }
+              }
+            } else if (msg.status === 'IDLE') {
+              const wasInProgress = geminiInteractionInProgressRef.current
+              geminiInteractionInProgressRef.current = false
+              geminiPendingToolsRef.current = false
+              geminiAwaitingToolAnswerRef.current = false
+              if (wasInProgress && (geminiAiBufRef.current.trim() || isRespondingRef.current)) {
+                finalizeGeminiTurn()
+              } else {
+                setIsGeminiThinking(false)
+                setGeminiStatusText(null)
+              }
             }
           } else if (msg.type === 'input_transcript' && msg.text) {
             if (!isManualMode && !geminiAiSpeakingRef.current && Date.now() >= geminiEchoTailUntilRef.current) {
@@ -1388,6 +2143,9 @@ ${noteTitles || 'No notes available.'}
             }
           } else if (msg.type === 'output_transcript' && msg.text) {
             setIsGeminiThinking(false)
+            if (!geminiPendingToolsRef.current) {
+              geminiAwaitingToolAnswerRef.current = false
+            }
             if (!geminiAiSpeakingRef.current) {
               // If a previous turn's reveal was still pending commit, flush it cleanly first
               if (geminiPendingCommitRef.current) {
@@ -1427,6 +2185,9 @@ ${noteTitles || 'No notes available.'}
             startGeminiRevealLoop()
           } else if (msg.type === 'audio' && msg.data) {
             setIsGeminiThinking(false)
+            if (!geminiPendingToolsRef.current) {
+              geminiAwaitingToolAnswerRef.current = false
+            }
             if (!geminiAiSpeakingRef.current) {
               if (geminiPendingCommitRef.current) {
                 flushPendingGeminiReveal()
@@ -1486,6 +2247,15 @@ ${noteTitles || 'No notes available.'}
                 geminiEchoTailUntilRef.current = Date.now() + 700
                 geminiLastVoiceActivityRef.current = 0
                 setIsAiSpeaking(false)
+
+                // If Gemini 3.8 Extended Thinking or an async tool call is still in progress
+                // (e.g., right after a spoken filler like "Checking your sources..."),
+                // keep the thinking indicator visible and wait for the follow-up answer.
+                if (geminiInteractionInProgressRef.current || geminiPendingToolsRef.current) {
+                  setIsGeminiThinking(true)
+                  return
+                }
+
                 // Audio finished playing: cleanly swap live word-by-word reveal into final chat message
                 flushPendingGeminiReveal()
                 if (isManualMode) {
@@ -1499,57 +2269,41 @@ ${noteTitles || 'No notes available.'}
                     t.enabled = true
                   })
                 }
+                if (geminiGoAwayPendingRef.current && geminiResumeHandleRef.current) {
+                  triggerTransparentResume()
+                }
               }, remainMs)
             }
           } else if (msg.type === 'interrupted') {
             setIsGeminiThinking(false)
+            setGeminiStatusText(null)
+            geminiInteractionInProgressRef.current = false
+            geminiPendingToolsRef.current = false
+            geminiAwaitingToolAnswerRef.current = false
             stopGeminiLivePlayback()
           } else if (msg.type === 'turn_complete') {
-            setIsGeminiThinking(false)
-            geminiUserWasSpeakingRef.current = false
-            const audioStillPlaying = Boolean(geminiSpeakingTimerRef.current)
-            const userText = geminiUserBufRef.current.trim()
-            const alreadyCommitted = geminiUserCommittedRef.current
-            const aiText = geminiAiBufRef.current.trim()
-            geminiUserBufRef.current = ''
-            geminiUserCommittedRef.current = false
-            geminiAiBufRef.current = ''
-            if (!isManualMode) {
-              setInput('')
-            }
+            const stillWorking =
+              msg.interaction_status === 'IN_PROGRESS' ||
+              geminiInteractionInProgressRef.current ||
+              (typeof msg.pending_tools === 'number' && msg.pending_tools > 0) ||
+              geminiPendingToolsRef.current ||
+              geminiAwaitingToolAnswerRef.current
 
-            // Persist to DB immediately so the turn is never lost
-            if (aiText) {
-              void persistVoiceTurnToDb(userText || '(Voice message)', aiText)
-            }
-
-            if (audioStillPlaying && aiText) {
-              // Keep sequential word-by-word reveal running in sync until the audio finishes!
-              geminiPendingCommitRef.current = { userText, alreadyCommitted, aiText }
-              startGeminiRevealLoop()
-            } else {
-              geminiAiSpeakingRef.current = false
-              geminiEchoTailUntilRef.current = Date.now() + 700
-              geminiLastVoiceActivityRef.current = 0
-              if (isManualMode) {
-                isRespondingRef.current = false
-                setIsStreamingVoiceReply(false)
-                if (voiceActiveRef.current) {
-                  resumeDictationAfterAiRef.current()
-                }
-              } else if (voiceActiveRef.current && mediaStreamRef.current) {
-                mediaStreamRef.current.getAudioTracks().forEach((t) => {
-                  t.enabled = true
-                })
+            if (stillWorking) {
+              // Gemini 3.8 Live is still running an async tool or background extended thinking
+              // (e.g. after a spoken conversational filler). Keep accumulating seamlessly.
+              if (geminiAiBufRef.current && !/\s$/.test(geminiAiBufRef.current)) {
+                geminiAiBufRef.current += ' '
               }
-              setIsStreamingVoiceReply(false)
-              geminiPendingCommitRef.current = aiText
-                ? { userText, alreadyCommitted, aiText }
-                : null
-              flushPendingGeminiReveal()
+              if (!geminiAiSpeakingRef.current) {
+                setIsGeminiThinking(true)
+              }
+              return
             }
+
+            finalizeGeminiTurn()
           } else if (msg.type === 'error') {
-            toast.error(`Gemini Live: ${msg.message || 'Connection error'}`)
+            toast.error(`Gemini 3.8 Live: ${msg.message || 'Connection error'}`)
             stopGeminiLiveSession()
           }
         } catch {
@@ -1558,11 +2312,19 @@ ${noteTitles || 'No notes available.'}
       }
 
       ws.onerror = () => {
+        if (geminiResumingRef.current) return
         toast.error('Gemini Live WebSocket error — check that the Open Notebook API is running')
         stopGeminiLiveSession()
       }
 
       ws.onclose = () => {
+        if (geminiResumingRef.current) {
+          return
+        }
+        if (voiceActiveRef.current && geminiGoAwayPendingRef.current && geminiResumeHandleRef.current) {
+          triggerTransparentResume()
+          return
+        }
         if (voiceActiveRef.current) {
           stopGeminiLiveSession()
         } else {
@@ -1571,7 +2333,7 @@ ${noteTitles || 'No notes available.'}
       }
     } catch (err: unknown) {
       setGeminiConnecting(false)
-      toast.error('Gemini Live failed: ' + ((err as Error)?.message || 'Allow microphone permission'))
+      toast.error('Gemini 3.8 Live failed: ' + ((err as Error)?.message || 'Allow microphone permission'))
       stopGeminiLiveSession()
     }
   }, [
@@ -1590,6 +2352,12 @@ ${noteTitles || 'No notes available.'}
     appendVoiceTurn,
     persistVoiceTurnToDb,
   ])
+
+  useEffect(() => {
+    startGeminiLiveSessionRef.current = (handle) => {
+      void startGeminiLiveSession(handle)
+    }
+  }, [startGeminiLiveSession])
 
   const stopInlineVoiceMode = useCallback(() => {
     voiceActiveRef.current = false
@@ -1938,7 +2706,8 @@ ${noteTitles || 'No notes available.'}
     const abort = new AbortController()
     ttsAbortRef.current = abort
     setReadingId(itemId)
-    setIsAiSpeaking(true)
+    setIsReadAloudLoading(true)
+    setIsAiSpeaking(false)
 
     try {
       const selector = `[data-readaloud-id="${itemId.replace(/"/g, '\\"')}"]`
@@ -1963,48 +2732,125 @@ ${noteTitles || 'No notes available.'}
         return domHandle
       }
 
-      // Split into natural sentences (preserving filenames like GLOSSARY.md) and pipeline 1 sentence ahead
-      // so Sentence 1 gets full CPU and starts speaking quickly without contention.
-      const chunks = splitIntoSpeechSentences(clean)
-      if (chunks.length === 0) return
+      // Wait one animation frame after setReadingId/setIsAiSpeaking so React finishes committing
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
+      if (abort.signal.aborted) return
 
+      const initialDom = ensureDomHandle()
+      const domSentences = initialDom?.sentences || []
+      const useDomSentences = domSentences.length > 0
+      const rawChunks: Array<{ text: string; startIdx?: number; endIdx?: number }> = useDomSentences
+        ? domSentences.map((s) => ({ text: s.text, startIdx: s.startIdx, endIdx: s.endIdx }))
+        : splitIntoSpeechSentences(clean).map((text) => ({ text }))
+      if (rawChunks.length === 0) return
+
+      // Fast-path: when Read Aloud is set to Gemini 3.8 Live (default), stream PCM audio +
+      // output_transcript live over WebSocket so the exact Live Chat voice starts in ~1s!
+      const activeReadAloudProvider = readAloudTtsRef.current || 'gemini-3.8-live'
+      if (activeReadAloudProvider === 'gemini-3.8-live') {
+        const streamText = useDomSentences
+          ? domSentences.map((s) => s.text).join(' ')
+          : clean
+        const streamedOk = await playGeminiLiveReadAloudStream(
+          streamText,
+          ensureDomHandle,
+          abort.signal,
+          () => {
+            setIsReadAloudLoading(false)
+            setIsAiSpeaking(true)
+          }
+        )
+        if (streamedOk || abort.signal.aborted) {
+          return
+        }
+      }
+
+      // When using Gemini 3.8 TTS, batch consecutive DOM sentences (up to ~1,200 chars) into
+      // 1 API call per answer so Free Tier quota lasts 10x longer and speech flows seamlessly
+      // without inter-sentence pauses or voice drift. Local Kokoro stays sentence-by-sentence.
+      const isGeminiReadAloud = activeReadAloudProvider.startsWith('gemini-')
+      const chunks: Array<{ text: string; startIdx?: number; endIdx?: number }> = []
+      if (isGeminiReadAloud) {
+        const MAX_GEMINI_CHUNK_CHARS = 1200
+        for (const item of rawChunks) {
+          const prev = chunks[chunks.length - 1]
+          if (
+            prev &&
+            prev.text.length + item.text.length + 1 <= MAX_GEMINI_CHUNK_CHARS &&
+            typeof prev.endIdx === 'number' &&
+            typeof item.startIdx === 'number' &&
+            item.startIdx >= prev.endIdx
+          ) {
+            prev.text = `${prev.text} ${item.text}`
+            prev.endIdx = item.endIdx
+          } else {
+            chunks.push({ ...item })
+          }
+        }
+      } else {
+        chunks.push(...rawChunks)
+      }
+
+      // Prepend 400ms warm-up silence to Chunk 0 so Windows/Bluetooth audio output wakes
+      // cleanly BEFORE Word 1 is spoken (subsequent chunks reuse the warm AudioContext).
       let currentPromise: Promise<{ blob: Blob; duration: number; words: TimedWordEntry[] } | null> | null =
-        fetchTtsTimed(chunks[0], abort.signal).catch(() => null)
+        fetchTtsTimed(chunks[0].text, abort.signal, 400).catch(() => null)
 
       for (let i = 0; i < chunks.length; i++) {
         if (abort.signal.aborted) break
         const timed = currentPromise ? await currentPromise : null
         if (abort.signal.aborted) break
 
-        // Immediately prefetch the next sentence while this sentence plays
+        // Immediately prefetch the next chunk while this chunk plays
         currentPromise =
           i + 1 < chunks.length
-            ? fetchTtsTimed(chunks[i + 1], abort.signal).catch(() => null)
+            ? fetchTtsTimed(chunks[i + 1].text, abort.signal, 0).catch(() => null)
             : null
 
         if (!timed) continue
 
-        // Prepare (or verify) DOM spans AFTER React has committed setReadingId/setIsAiSpeaking
+        // Verify DOM spans are still connected (re-wrap if a React re-render replaced nodes)
         const activeDom = ensureDomHandle()
+        const chunk = chunks[i]
 
         let schedule: Array<{ domIdx: number; start: number; end: number }> = []
         if (activeDom && activeDom.words.length > 0) {
-          const aligned = alignSentenceTimingsToDom(
-            chunks[i],
-            timed.words,
-            activeDom.words,
-            domCursor,
-            timed.duration
-          )
-          schedule = aligned.schedule
-          domCursor = aligned.nextCursor
+          if (
+            typeof chunk.startIdx === 'number' &&
+            typeof chunk.endIdx === 'number' &&
+            chunk.endIdx <= activeDom.words.length
+          ) {
+            // Exact 1:1 DOM sentence range — zero cumulative drift across sentences!
+            schedule = alignSentenceTimingsToDomRange(
+              timed.words,
+              activeDom.words,
+              chunk.startIdx,
+              chunk.endIdx,
+              timed.duration
+            )
+            domCursor = chunk.endIdx
+          } else {
+            const aligned = alignSentenceTimingsToDom(
+              chunk.text,
+              timed.words,
+              activeDom.words,
+              domCursor,
+              timed.duration
+            )
+            schedule = aligned.schedule
+            domCursor = aligned.nextCursor
+          }
         }
 
         await playAudioBlobTimed(
           timed.blob,
           abort.signal,
           schedule,
-          activeDom ? activeDom.highlightIndex : undefined
+          activeDom ? activeDom.highlightIndex : undefined,
+          () => {
+            setIsReadAloudLoading(false)
+            setIsAiSpeaking(true)
+          }
         )
       }
     } catch (err: unknown) {
@@ -2015,6 +2861,7 @@ ${noteTitles || 'No notes available.'}
     } finally {
       clearReadAloudHighlight()
       setReadingId((prev) => (prev === itemId ? null : prev))
+      setIsReadAloudLoading(false)
       setIsAiSpeaking(false)
       if (wasVoiceOn) {
         isRespondingRef.current = false
@@ -2805,8 +3652,9 @@ ${notesText.trim() || 'No notes available.'}
                 </div>
               ) : null}
 
-              {/* Status indicator (Searching / Thinking / Speaking) */}
+              {/* Status indicator (Searching / Thinking / Connecting / Speaking) */}
               {(isSearchingWeb ||
+                isReadAloudLoading ||
                 (isGeminiThinking && !isAiSpeaking && !geminiRevealedWords) ||
                 (isBusy && !streamingReplyText && !geminiRevealedWords) ||
                 isAiSpeaking) && (
@@ -2836,6 +3684,24 @@ ${notesText.trim() || 'No notes available.'}
                         <VolumeX className="h-3 w-3" /> Stop
                       </button>
                     </>
+                  ) : isReadAloudLoading ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8ab4f8]" />
+                      <span className="text-[#8ab4f8]">Connecting...</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stopVoicePlayback()
+                          isRespondingRef.current = false
+                          if (voiceActiveRef.current) {
+                            resumeDictationAfterAi()
+                          }
+                        }}
+                        className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#1e2026] hover:bg-[#2a2d36] text-[#c4c7c5] transition-colors"
+                      >
+                        <VolumeX className="h-3 w-3" /> Stop
+                      </button>
+                    </>
                   ) : (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8ab4f8]" />
@@ -2843,7 +3709,7 @@ ${notesText.trim() || 'No notes available.'}
                         {isSearchingWeb
                           ? 'Searching the web with Exa...'
                           : isGeminiThinking
-                          ? 'Thinking...'
+                          ? geminiStatusText || 'Thinking...'
                           : isPreparingSend && !chat.isSending
                           ? 'Searching sources...'
                           : 'Thinking...'}
@@ -2901,39 +3767,106 @@ ${notesText.trim() || 'No notes available.'}
                   </div>
 
                   {engine === 'gemini-live' && (
-                    <div className="pt-1.5 space-y-1">
-                      <span className="text-[10.5px] font-medium text-[#9aa0a6] block">
-                        Gemini Live Input
-                      </span>
-                      <div
-                        role="radiogroup"
-                        aria-label="Gemini Live Input Mode"
-                        className="grid grid-cols-2 gap-1.5"
-                      >
-                        {GEMINI_SEND_MODE_OPTIONS.map((modeOpt) => {
-                          const active = geminiSendMode === modeOpt.id
-                          return (
-                            <button
-                              key={modeOpt.id}
-                              type="button"
-                              role="radio"
-                              aria-checked={active}
-                              onClick={() => {
-                                if (voiceModeActive && geminiSendMode !== modeOpt.id) {
-                                  stopInlineVoiceMode()
-                                }
-                                setGeminiSendMode(modeOpt.id)
-                              }}
-                              className={`py-1 px-2 rounded-lg text-[11px] font-medium border transition-colors text-center ${
-                                active
-                                  ? 'bg-[#253a5e] text-[#a8c7fa] border-[#8ab4f8]/60'
-                                  : 'bg-[#141518] text-[#9aa0a6] border-[#2f3138] hover:bg-[#26282e] hover:text-[#e8eaed]'
-                              }`}
-                            >
-                              {modeOpt.label}
-                            </button>
-                          )
-                        })}
+                    <div className="pt-1.5 space-y-2">
+                      <div className="space-y-1">
+                        <span className="text-[10.5px] font-medium text-[#9aa0a6] block">
+                          Gemini 3.8 Mode
+                        </span>
+                        <div
+                          role="radiogroup"
+                          aria-label="Gemini 3.8 Live Model"
+                          className="grid grid-cols-2 gap-1.5"
+                        >
+                          {GEMINI_LIVE_MODEL_OPTIONS.map((modelOpt) => {
+                            const active = geminiLiveModel === modelOpt.id
+                            return (
+                              <button
+                                key={modelOpt.id}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                onClick={() => {
+                                  if (voiceModeActive && geminiLiveModel !== modelOpt.id) {
+                                    stopInlineVoiceMode()
+                                  }
+                                  setGeminiLiveModel(modelOpt.id)
+                                }}
+                                className={`py-1 px-2 rounded-lg text-[11px] font-medium border transition-colors text-center ${
+                                  active
+                                    ? 'bg-[#253a5e] text-[#a8c7fa] border-[#8ab4f8]/60'
+                                    : 'bg-[#141518] text-[#9aa0a6] border-[#2f3138] hover:bg-[#26282e] hover:text-[#e8eaed]'
+                                }`}
+                              >
+                                {modelOpt.shortLabel}
+                              </button>
+                            )
+                          })}
+                        </div>
+                        {geminiLiveModel === 'gemini-3.8-live-extended-thinking' && (
+                          <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                            <span className="text-[10px] text-[#9aa0a6]">Depth</span>
+                            <div className="flex items-center gap-1">
+                              {GEMINI_LIVE_THINKING_OPTIONS.map((lvl) => {
+                                const active = geminiLiveThinkingLevel === lvl.id
+                                return (
+                                  <button
+                                    key={lvl.id}
+                                    type="button"
+                                    onClick={() => {
+                                      if (voiceModeActive && geminiLiveThinkingLevel !== lvl.id) {
+                                        stopInlineVoiceMode()
+                                      }
+                                      setGeminiLiveThinkingLevel(lvl.id)
+                                    }}
+                                    className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium border transition-colors ${
+                                      active
+                                        ? 'bg-[#253a5e] text-[#a8c7fa] border-[#8ab4f8]/60'
+                                        : 'bg-[#141518] text-[#9aa0a6] border-[#2f3138] hover:bg-[#26282e] hover:text-[#e8eaed]'
+                                    }`}
+                                  >
+                                    {lvl.label}
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <span className="text-[10.5px] font-medium text-[#9aa0a6] block">
+                          Gemini Live Input
+                        </span>
+                        <div
+                          role="radiogroup"
+                          aria-label="Gemini Live Input Mode"
+                          className="grid grid-cols-2 gap-1.5"
+                        >
+                          {GEMINI_SEND_MODE_OPTIONS.map((modeOpt) => {
+                            const active = geminiSendMode === modeOpt.id
+                            return (
+                              <button
+                                key={modeOpt.id}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                onClick={() => {
+                                  if (voiceModeActive && geminiSendMode !== modeOpt.id) {
+                                    stopInlineVoiceMode()
+                                  }
+                                  setGeminiSendMode(modeOpt.id)
+                                }}
+                                className={`py-1 px-2 rounded-lg text-[11px] font-medium border transition-colors text-center ${
+                                  active
+                                    ? 'bg-[#253a5e] text-[#a8c7fa] border-[#8ab4f8]/60'
+                                    : 'bg-[#141518] text-[#9aa0a6] border-[#2f3138] hover:bg-[#26282e] hover:text-[#e8eaed]'
+                                }`}
+                              >
+                                {modeOpt.label}
+                              </button>
+                            )
+                          })}
+                        </div>
                       </div>
                     </div>
                   )}
@@ -3147,16 +4080,32 @@ ${notesText.trim() || 'No notes available.'}
 
             <p className="text-center text-[11px] text-[#757a82] mt-2 select-none">
               {geminiConnecting
-                ? 'Connecting to Gemini Live...'
+                ? `Connecting to ${
+                    geminiLiveModel === 'gemini-3.8-live-extended-thinking'
+                      ? 'Gemini 3.8 Deep Think'
+                      : 'Gemini 3.8 Live'
+                  }...`
                 : voiceModeActive
                 ? engine === 'gemini-live'
                   ? geminiSendMode === 'hands-free'
-                    ? `Gemini Live ON (Hands-free · ${geminiVoice}) — speak naturally`
-                    : `Gemini Live ON (${geminiVoice}) — speak into the box and press ↑ to send`
+                    ? `${
+                        geminiLiveModel === 'gemini-3.8-live-extended-thinking'
+                          ? 'Gemini 3.8 Deep Think'
+                          : 'Gemini 3.8 Live'
+                      } ON (Hands-free · ${geminiVoice}) — speak naturally`
+                    : `${
+                        geminiLiveModel === 'gemini-3.8-live-extended-thinking'
+                          ? 'Gemini 3.8 Deep Think'
+                          : 'Gemini 3.8 Live'
+                      } ON (${geminiVoice}) — speak into the box and press ↑ to send`
                   : `Local Voice ON (${resolvedVoiceModel} · Kokoro-82M) — speak into the box and press ↑`
                 : `Voice ready: ${
                     engine === 'gemini-live'
-                      ? `Gemini Live (${geminiSendMode === 'hands-free' ? 'Hands-free' : 'Press ↑ to send'})`
+                      ? `${
+                          geminiLiveModel === 'gemini-3.8-live-extended-thinking'
+                            ? 'Gemini 3.8 Deep Think'
+                            : 'Gemini 3.8 Live'
+                        } (${geminiSendMode === 'hands-free' ? 'Hands-free' : 'Press ↑ to send'})`
                       : 'Local Voice + Chat Model'
                   } · Click the voice icon to talk.`}
             </p>

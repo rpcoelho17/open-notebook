@@ -26,6 +26,19 @@ _WHISPER_MODEL = None
 _WHISPER_LOCK = threading.Lock()
 _KOKORO_MODEL = None
 _KOKORO_LOCK = threading.Lock()
+_GEMINI_TTS_CLIENT = None
+_GEMINI_TTS_LOCK = threading.Lock()
+
+GEMINI_TTS_MODELS = {
+    "gemini-3.8-live": "gemini-3.8-live",
+    "gemini-3.8-live-read": "gemini-3.8-live",
+    "gemini-3.8-flash-tts": "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts": "gemini-3.8-flash-lite-tts",
+    "gemini": "gemini-3.8-live",
+    "gemini-tts": "gemini-3.8-flash-tts",
+    "gemini-lite": "gemini-3.8-flash-lite-tts",
+}
+GEMINI_TTS_VOICES = {"Kore", "Puck", "Charon", "Fenrir", "Aoede"}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = REPO_ROOT / ".env"
@@ -50,6 +63,185 @@ def get_exa_api_key() -> str:
         except OSError:
             pass
     return ""
+
+_GEMINI_TTS_COOLDOWN_UNTIL: dict[str, float] = {}
+
+def get_gemini_api_key() -> str:
+    for env_name in ("GOOGLE_GEMINI_API", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(env_name, "").strip().strip('"').strip("'")
+        if val:
+            return val
+    if ENV_PATH.is_file():
+        try:
+            found = {}
+            for line in ENV_PATH.read_text(encoding="utf-8-sig").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                k, v = stripped.split("=", 1)
+                k = k.strip()
+                if k in ("GOOGLE_GEMINI_API", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        found[k] = val
+            for env_name in ("GOOGLE_GEMINI_API", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                if env_name in found:
+                    return found[env_name]
+        except OSError:
+            pass
+    return ""
+
+def synthesize_gemini_tts(
+    text: str,
+    model: str = "gemini-3.8-flash-tts",
+    voice: str = "Kore",
+    style: str = "",
+) -> tuple[bytes, str]:
+    """Call Gemini 3.8 TTS directly via v1beta Interactions REST (fast fail on 429, no SDK retry hang)."""
+    import base64 as _b64
+
+    api_key = get_gemini_api_key()
+    if not api_key:
+        raise RuntimeError("No Gemini API key configured in .env")
+
+    now = time.time()
+    if now < _GEMINI_TTS_COOLDOWN_UNTIL.get(model, 0.0):
+        raise RuntimeError(f"{model} is in rate-limit cooldown")
+
+    safe_voice = voice if voice in GEMINI_TTS_VOICES else "Kore"
+    content_item: dict = {"type": "text", "text": text}
+    # Only attach speech_metadata style if explicitly requested; omitting it preserves
+    # the exact same natural voice persona as Gemini 3.8 Live for Kore/Puck/Charon/etc.
+    if style:
+        content_item["annotations"] = [{"type": "speech_metadata", "style": style}]
+
+    body = json.dumps(
+        {
+            "model": model,
+            "input": [{"type": "user_input", "content": [content_item]}],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": safe_voice}]},
+            "store": False,
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        data=body,
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as http_err:
+        err_body = http_err.read().decode("utf-8", errors="replace")[:300]
+        if http_err.code == 429:
+            _GEMINI_TTS_COOLDOWN_UNTIL[model] = time.time() + 300.0
+        raise RuntimeError(f"HTTP {http_err.code}: {err_body}") from http_err
+
+    b64_data = None
+    mime = "audio/wav"
+    for step in data.get("steps") or []:
+        if step.get("type") == "model_output":
+            for item in step.get("content") or []:
+                if item.get("type") == "audio" and item.get("data"):
+                    b64_data = item["data"]
+                    if item.get("mime_type"):
+                        mime = item["mime_type"]
+    if not b64_data:
+        raise RuntimeError(f"{model} returned no audio payload")
+    return _b64.b64decode(b64_data), mime
+
+
+def synthesize_gemini_live_read(
+    text: str,
+    voice: str = "Kore",
+) -> tuple[bytes, str]:
+    """Use gemini-3.8-live in strict verbatim mode so Read Aloud matches Live Chat's voice 100%."""
+    import wave
+
+    api_key = get_gemini_api_key()
+    if not api_key:
+        raise RuntimeError("No Gemini API key configured in .env")
+
+    safe_voice = voice if voice in GEMINI_TTS_VOICES else "Kore"
+
+    async def _run_live_read() -> bytes:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+        cfg = types.LiveConnectConfig(
+            response_modalities=[types.Modality.AUDIO],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=safe_voice)
+                )
+            ),
+            system_instruction=types.Content(
+                parts=[
+                    types.Part(
+                        text=(
+                            "Read any text the user gives you aloud verbatim, word for word, "
+                            "with no intro, commentary, or outro."
+                        )
+                    )
+                ]
+            ),
+        )
+        pcm = bytearray()
+        async with client.aio.live.connect(model="gemini-3.8-live", config=cfg) as session:
+            await session.send_realtime_input(
+                text=f"Read aloud verbatim without any extra words:\n{text}"
+            )
+            async for resp in session.receive():
+                sc = getattr(resp, "server_content", None)
+                if sc and getattr(sc, "model_turn", None) and sc.model_turn.parts:
+                    for part in sc.model_turn.parts:
+                        inline = getattr(part, "inline_data", None)
+                        if inline and inline.data:
+                            pcm.extend(inline.data)
+                if sc and getattr(sc, "turn_complete", False):
+                    break
+        return bytes(pcm)
+
+    pcm_bytes = asyncio.run(asyncio.wait_for(_run_live_read(), timeout=40.0))
+    if not pcm_bytes:
+        raise RuntimeError("gemini-3.8-live returned no audio")
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)  # 16-bit signed PCM
+        wf.setframerate(24000)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue(), "audio/wav"
+
+
+def prepend_wav_silence(wav_bytes: bytes, pad_ms: int) -> tuple[bytes, float]:
+    """Prepend clean digital silence to WAV bytes so OS/Bluetooth audio wake-up never clips Word 1."""
+    if pad_ms <= 0:
+        return wav_bytes, 0.0
+    import numpy as np
+    import soundfile as sf
+
+    samples, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+    pad_frames = int(round(sr * (pad_ms / 1000.0)))
+    if pad_frames <= 0:
+        return wav_bytes, 0.0
+    if samples.ndim == 1:
+        pad = np.zeros(pad_frames, dtype=np.float32)
+        padded = np.concatenate([pad, samples])
+    else:
+        pad = np.zeros((pad_frames, samples.shape[1]), dtype=np.float32)
+        padded = np.concatenate([pad, samples], axis=0)
+    out = io.BytesIO()
+    sf.write(out, padded, sr, format="WAV")
+    return out.getvalue(), pad_frames / float(sr)
 
 def get_whisper_model():
     global _WHISPER_MODEL
@@ -975,6 +1167,7 @@ class CodexBridgeHandler(BaseHTTPRequestHandler):
         speed = float(req.get("speed") or 1.0)
         response_format = (req.get("response_format") or "wav").strip().lower()
         include_timings = bool(req.get("include_timings", False))
+        pad_lead_ms = max(0, min(1000, int(req.get("pad_lead_ms") or 0)))
 
         openai_to_kokoro = {
             "nova": "af_heart",
@@ -990,7 +1183,48 @@ class CodexBridgeHandler(BaseHTTPRequestHandler):
         }
 
         try:
-            if "edge" in provider:
+            provider_used = provider
+            fallback_used = False
+            gemini_model = GEMINI_TTS_MODELS.get(provider)
+
+            if gemini_model:
+                gemini_voice = (req.get("voice") or "Kore").strip()
+                gemini_style = (req.get("style") or "").strip()
+                # Cascade cleanly while preserving the chosen Gemini voice before ever falling back to Kokoro.
+                if gemini_model == "gemini-3.8-live":
+                    candidates = ["gemini-3.8-live", "gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
+                elif gemini_model == "gemini-3.8-flash-tts":
+                    candidates = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.8-live"]
+                else:
+                    candidates = ["gemini-3.8-flash-lite-tts", "gemini-3.8-live", "gemini-3.8-flash-tts"]
+
+                synthesized = False
+                for idx_c, cand_model in enumerate(candidates):
+                    try:
+                        if cand_model == "gemini-3.8-live":
+                            audio_bytes, content_type = synthesize_gemini_live_read(
+                                text=text,
+                                voice=gemini_voice,
+                            )
+                        else:
+                            audio_bytes, content_type = synthesize_gemini_tts(
+                                text=text,
+                                model=cand_model,
+                                voice=gemini_voice,
+                                style=gemini_style,
+                            )
+                        provider_used = cand_model
+                        fallback_used = idx_c > 0
+                        synthesized = True
+                        break
+                    except Exception as gemini_err:
+                        print(f"[Codex Bridge] {cand_model} unavailable ({gemini_err})")
+                if not synthesized:
+                    print("[Codex Bridge] All Gemini 3.8 audio models unavailable; falling back to Kokoro-82M")
+                    fallback_used = True
+                    gemini_model = None
+
+            if not gemini_model and "edge" in provider:
                 import edge_tts
                 voice = req.get("voice") or "en-US-AvaMultilingualNeural"
 
@@ -1004,16 +1238,24 @@ class CodexBridgeHandler(BaseHTTPRequestHandler):
 
                 audio_bytes = asyncio.run(_gen_edge())
                 content_type = "audio/mpeg"
-            else:
+                provider_used = "edge"
+            elif not gemini_model:
                 import soundfile as sf
-                raw_voice = (req.get("voice") or "af_heart").strip()
+                raw_voice = (
+                    (req.get("fallback_voice") or "af_heart").strip()
+                    if fallback_used
+                    else (req.get("voice") or "af_heart").strip()
+                )
                 voice = openai_to_kokoro.get(raw_voice.lower(), raw_voice)
+                if voice in GEMINI_TTS_VOICES:
+                    voice = "af_heart"
                 lang = "en-gb" if voice.startswith("b") else "en-us"
                 kokoro = get_kokoro_model()
                 samples, sample_rate = kokoro.create(text, voice=voice, speed=speed, lang=lang)
                 buf = io.BytesIO()
                 sf.write(buf, samples, sample_rate, format="WAV")
                 wav_bytes = buf.getvalue()
+                provider_used = "kokoro"
 
                 if response_format == "mp3":
                     ffmpeg_exe = None
@@ -1091,12 +1333,27 @@ class CodexBridgeHandler(BaseHTTPRequestHandler):
                 except Exception as align_err:
                     print(f"[Codex Bridge] Word alignment skipped: {align_err}")
 
+                # Prepend warm-up silence AFTER Whisper alignment and shift timestamps identically
+                # so OS/Bluetooth audio output wakes cleanly before Word 1 is spoken.
+                if pad_lead_ms > 0 and content_type == "audio/wav":
+                    try:
+                        audio_bytes, pad_sec = prepend_wav_silence(audio_bytes, pad_lead_ms)
+                        if pad_sec > 0:
+                            duration_sec += pad_sec
+                            for w in word_timings:
+                                w["start"] = round(w["start"] + pad_sec, 3)
+                                w["end"] = round(w["end"] + pad_sec, 3)
+                    except Exception as pad_err:
+                        print(f"[Codex Bridge] Lead-in silence pad skipped: {pad_err}")
+
                 payload = json.dumps(
                     {
                         "audio_base64": _b64.b64encode(audio_bytes).decode("ascii"),
                         "content_type": content_type,
                         "duration": round(duration_sec, 3),
                         "words": word_timings,
+                        "provider_used": provider_used,
+                        "fallback": fallback_used,
                     }
                 ).encode("utf-8")
                 self.send_response(200)

@@ -5,6 +5,74 @@ import { persist } from 'zustand/middleware'
 
 export type VoiceEngine = 'gemini-live' | 'local-kokoro'
 export type GeminiSendMode = 'manual' | 'hands-free'
+export type GeminiLiveModel = 'gemini-3.8-live' | 'gemini-3.8-live-extended-thinking'
+export type GeminiLiveThinkingLevel = 'low' | 'medium' | 'high'
+export type ReadAloudTtsProvider =
+  | 'gemini-3.8-live'
+  | 'gemini-3.8-flash-tts'
+  | 'gemini-3.8-flash-lite-tts'
+  | 'kokoro'
+
+export const READ_ALOUD_TTS_OPTIONS: {
+  id: ReadAloudTtsProvider
+  label: string
+  shortLabel: string
+  description: string
+}[] = [
+  {
+    id: 'gemini-3.8-live',
+    label: 'Gemini 3.8 Live (Exact Match)',
+    shortLabel: '3.8 Live Voice',
+    description: 'Exact same voice as direct Live Chat (verbatim reading)',
+  },
+  {
+    id: 'gemini-3.8-flash-tts',
+    label: 'Gemini 3.8 Flash TTS',
+    shortLabel: '3.8 Flash TTS',
+    description: 'Studio TTS narrator (10/day on Free Tier, auto-fallback)',
+  },
+  {
+    id: 'gemini-3.8-flash-lite-tts',
+    label: 'Gemini 3.8 Flash-Lite TTS',
+    shortLabel: '3.8 Lite TTS',
+    description: 'Fast, cost-efficient Gemini 3.8 TTS narrator',
+  },
+  {
+    id: 'kokoro',
+    label: 'Local Kokoro-82M',
+    shortLabel: 'Kokoro-82M',
+    description: 'Instant offline local TTS on your PC',
+  },
+]
+
+export const GEMINI_LIVE_MODEL_OPTIONS: {
+  id: GeminiLiveModel
+  label: string
+  shortLabel: string
+  description: string
+}[] = [
+  {
+    id: 'gemini-3.8-live',
+    label: 'Gemini 3.8 Live (Fast)',
+    shortLabel: '3.8 Fast',
+    description: 'Low-latency native speech-to-speech with async non-blocking source lookup',
+  },
+  {
+    id: 'gemini-3.8-live-extended-thinking',
+    label: 'Gemini 3.8 Extended Thinking',
+    shortLabel: '3.8 Deep Think',
+    description: 'Background reasoning with spoken fillers & async source lookup for complex questions',
+  },
+]
+
+export const GEMINI_LIVE_THINKING_OPTIONS: {
+  id: GeminiLiveThinkingLevel
+  label: string
+}[] = [
+  { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Med' },
+  { id: 'high', label: 'High' },
+]
 
 export const GEMINI_SEND_MODE_OPTIONS: {
   id: GeminiSendMode
@@ -14,12 +82,12 @@ export const GEMINI_SEND_MODE_OPTIONS: {
   {
     id: 'manual',
     label: 'Press ↑ to send',
-    description: 'Dictate into the chat box, edit if needed, then click ↑ for Gemini Live voice reply',
+    description: 'Dictate into the chat box, edit if needed, then click ↑ for Gemini 3.8 Live voice reply',
   },
   {
     id: 'hands-free',
     label: 'Hands-free',
-    description: 'Live voice conversation — Gemini responds automatically when you pause',
+    description: 'Live voice conversation — Gemini 3.8 responds automatically when you pause',
   },
 ]
 
@@ -32,10 +100,10 @@ export const VOICE_ENGINE_OPTIONS: {
 }[] = [
   {
     id: 'gemini-live',
-    title: 'Gemini Live',
-    shortLabel: 'Gemini Live',
-    subtitle: 'Native real-time speech-to-speech via Gemini Live (speak naturally, instant voice replies)',
-    badge: 'Default · Cloud S2S',
+    title: 'Gemini 3.8 Live',
+    shortLabel: 'Gemini 3.8 Live',
+    subtitle: 'Native speech-to-speech via Gemini 3.8 Live (async source lookup, extended thinking, session resumption)',
+    badge: 'Default · 3.8 S2S',
   },
   {
     id: 'local-kokoro',
@@ -106,6 +174,9 @@ export function getModelMaxContextTokens(modelName: string): number {
 interface VoiceSettingsState {
   engine: VoiceEngine
   geminiSendMode: GeminiSendMode
+  geminiLiveModel: GeminiLiveModel
+  geminiLiveThinkingLevel: GeminiLiveThinkingLevel
+  readAloudTts: ReadAloudTtsProvider
   voiceModel: string
   reasoningEffort: ReasoningEffort
   /** null means "use maximum context window supported by the chosen model" */
@@ -118,6 +189,9 @@ interface VoiceSettingsState {
   unreadNoteIds: string[]
   setEngine: (engine: VoiceEngine) => void
   setGeminiSendMode: (mode: GeminiSendMode) => void
+  setGeminiLiveModel: (model: GeminiLiveModel) => void
+  setGeminiLiveThinkingLevel: (level: GeminiLiveThinkingLevel) => void
+  setReadAloudTts: (provider: ReadAloudTtsProvider) => void
   setVoiceModel: (model: string) => void
   setReasoningEffort: (effort: ReasoningEffort) => void
   setContextWindowTokens: (tokens: number | null) => void
@@ -135,6 +209,9 @@ export const useVoiceSettingsStore = create<VoiceSettingsState>()(
     (set) => ({
       engine: 'gemini-live',
       geminiSendMode: 'manual',
+      geminiLiveModel: 'gemini-3.8-live',
+      geminiLiveThinkingLevel: 'low',
+      readAloudTts: 'gemini-3.8-live',
       voiceModel: 'match-chat',
       reasoningEffort: 'none',
       contextWindowTokens: null,
@@ -146,6 +223,9 @@ export const useVoiceSettingsStore = create<VoiceSettingsState>()(
       unreadNoteIds: [],
       setEngine: (engine) => set({ engine }),
       setGeminiSendMode: (geminiSendMode) => set({ geminiSendMode }),
+      setGeminiLiveModel: (geminiLiveModel) => set({ geminiLiveModel }),
+      setGeminiLiveThinkingLevel: (geminiLiveThinkingLevel) => set({ geminiLiveThinkingLevel }),
+      setReadAloudTts: (readAloudTts) => set({ readAloudTts }),
       setVoiceModel: (voiceModel) => set({ voiceModel }),
       setReasoningEffort: (reasoningEffort) => {
         if (typeof window !== 'undefined') {
@@ -190,17 +270,34 @@ export const useVoiceSettingsStore = create<VoiceSettingsState>()(
     }),
     {
       name: 'open-notebook-voice-settings',
-      version: 3,
+      version: 6,
       migrate: (persistedState: unknown, version: number) => {
         const state = (persistedState as Record<string, unknown>) || {}
         const nextEngine =
           state.engine === 'local-kokoro' ? 'local-kokoro' : 'gemini-live'
+        const nextLiveModel: GeminiLiveModel =
+          state.geminiLiveModel === 'gemini-3.8-live-extended-thinking'
+            ? 'gemini-3.8-live-extended-thinking'
+            : 'gemini-3.8-live'
+        const nextThinking: GeminiLiveThinkingLevel =
+          state.geminiLiveThinkingLevel === 'medium' || state.geminiLiveThinkingLevel === 'high'
+            ? state.geminiLiveThinkingLevel
+            : 'low'
+        const nextReadAloud: ReadAloudTtsProvider =
+          state.readAloudTts === 'kokoro' || state.readAloudTts === 'gemini-3.8-flash-lite-tts'
+            ? state.readAloudTts
+            : version >= 6 && state.readAloudTts === 'gemini-3.8-flash-tts'
+            ? 'gemini-3.8-flash-tts'
+            : 'gemini-3.8-live'
         return {
           ...state,
           engine: version < 2 ? 'gemini-live' : nextEngine,
           geminiVoice: (state.geminiVoice as string) || 'Kore',
           geminiSendMode:
             state.geminiSendMode === 'hands-free' ? 'hands-free' : 'manual',
+          geminiLiveModel: nextLiveModel,
+          geminiLiveThinkingLevel: nextThinking,
+          readAloudTts: nextReadAloud,
         }
       },
     }

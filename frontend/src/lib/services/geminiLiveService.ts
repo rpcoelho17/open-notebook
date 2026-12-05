@@ -162,7 +162,7 @@ ${notesContext}
         systemInstruction,
       }
 
-      const modelName = options.model || 'gemini-3.1-flash-live-preview'
+      const modelName = options.model || 'gemini-3.8-live'
       console.log(`GeminiLiveService: Connecting to ${modelName}...`)
 
       this.session = await this.ai.live.connect({
@@ -198,10 +198,15 @@ ${notesContext}
   private handleServerMessage(message: any) {
     const serverContent = message.serverContent
 
-    // 1. Audio output chunk
-    const base64Audio = serverContent?.modelTurn?.parts?.[0]?.inlineData?.data
-    if (base64Audio) {
-      this.playAudioChunk(decodeBase64(base64Audio))
+    // 1. Audio output chunks — process ALL parts in each server event
+    const parts = serverContent?.modelTurn?.parts
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        const base64Audio = part?.inlineData?.data
+        if (base64Audio) {
+          this.playAudioChunk(decodeBase64(base64Audio))
+        }
+      }
     }
 
     // 2. Interruption detection (barge-in)
