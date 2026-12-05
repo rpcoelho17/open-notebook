@@ -17,6 +17,12 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import {
   AudioLines,
   FileText,
   BarChart3,
@@ -121,6 +127,46 @@ const BUILTIN_REPORTS: BuiltInReportOption[] = [
       'Write a comprehensive Study Guide with: # Study Guide title, Core Concepts Glossary, Key Questions & Answers, and Deep-Dive Review Points.',
   },
 ]
+
+function TruncatedTitleTooltip({
+  text,
+  className = 'text-[13px] font-medium text-[#e8eaed] truncate leading-snug',
+}: {
+  text: string
+  className?: string
+}) {
+  const textRef = useRef<HTMLParagraphElement>(null)
+  const [open, setOpen] = useState(false)
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setOpen(false)
+      return
+    }
+    const el = textRef.current
+    if (el && el.scrollWidth > el.clientWidth + 1) {
+      setOpen(true)
+    }
+  }
+
+  return (
+    <Tooltip open={open} onOpenChange={handleOpenChange}>
+      <TooltipTrigger asChild>
+        <p ref={textRef} className={className}>
+          {text}
+        </p>
+      </TooltipTrigger>
+      <TooltipContent
+        side="left"
+        align="center"
+        sideOffset={10}
+        className="max-w-[360px] text-wrap rounded-xl bg-[#25272d] border border-[#3a3d46] text-[#e8eaed] px-3 py-2 shadow-2xl z-50"
+      >
+        <p className="text-xs font-medium leading-snug break-words">{text}</p>
+      </TooltipContent>
+    </Tooltip>
+  )
+}
 
 interface StudioColumnProps {
   notes?: NoteResponse[]
@@ -627,6 +673,7 @@ Design requirements:
               </p>
             </div>
           ) : (
+            <TooltipProvider delayDuration={200}>
             <div className="space-y-1">
               {/* Podcast Episodes (Audio Overviews) — playable directly inside Studio */}
               {episodes.slice(0, 8).map((ep) => {
@@ -671,9 +718,7 @@ Design requirements:
                       </div>
 
                       <div className="flex-1 min-w-0">
-                        <p className="text-[13px] font-medium text-[#e8eaed] truncate leading-snug">
-                          {ep.name || 'Audio Overview'}
-                        </p>
+                        <TruncatedTitleTooltip text={ep.name || 'Audio Overview'} />
                         <p className="text-[11px] text-[#9aa0a6] truncate mt-0.5">
                           {isActive
                             ? 'Audio Overview · Generating...'
@@ -799,9 +844,7 @@ Design requirements:
 
                     {/* 1-line Title + Compact Metadata */}
                     <div className="flex-1 min-w-0">
-                      <p className="text-[13px] font-medium text-[#e8eaed] truncate leading-snug">
-                        {note.title || 'Untitled Note'}
-                      </p>
+                      <TruncatedTitleTooltip text={note.title || 'Untitled Note'} />
                       <p className="text-[11px] text-[#9aa0a6] truncate mt-0.5">
                         {label} · {srcLabel} · {compactRelativeTime(note.updated || note.created)}
                       </p>
@@ -847,6 +890,7 @@ Design requirements:
                 )
               })}
             </div>
+            </TooltipProvider>
           )}
         </div>
       </div>

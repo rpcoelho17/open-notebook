@@ -14,6 +14,7 @@ import { SessionManager } from '@/components/sources/SessionManager'
 import {
   convertReferencesToCompactMarkdown,
   createCompactReferenceLinkComponent,
+  formatReferencesForSavedNote,
 } from '@/lib/utils/source-references'
 import {
   prepareReadAloudDom,
@@ -1801,9 +1802,23 @@ ${noteTitles || 'No notes available.'}
     try {
       const titleSource = question ? `${question}\n${content}` : content
       const shortTitle = await generateShortNoteTitle(titleSource, notebook?.name || 'Saved Note')
+      const contentWithRefs = formatReferencesForSavedNote(
+        content,
+        sources.map((s) => ({
+          id: s.id,
+          title: s.title,
+          url: s.asset?.url ?? null,
+          filePath: s.asset?.file_path ?? null,
+        })),
+        notes.map((n) => ({
+          id: n.id,
+          title: n.title,
+        })),
+        'References'
+      )
       const noteBody = question
-        ? `**Question:** ${question}\n\n---\n\n${content}`
-        : content
+        ? `**Question:** ${question}\n\n---\n\n${contentWithRefs}`
+        : contentWithRefs
       const created = await createNote.mutateAsync({
         notebook_id: notebookId,
         title: shortTitle,

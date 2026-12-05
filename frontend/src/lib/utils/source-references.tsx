@@ -31,6 +31,13 @@ export interface ReferenceData {
   id: string
 }
 
+export interface ReferenceLookupItem {
+  id: string
+  title?: string | null
+  url?: string | null
+  filePath?: string | null
+}
+
 /**
  * Parse source references from text
  *
@@ -421,6 +428,95 @@ export function convertReferencesToCompactMarkdown(text: string, referencesLabel
   result = result + refListLines.join('\n')
 
   return result
+}
+
+/**
+ * Format inline [source:id] / [note:id] / [source_insight:id] references into
+ * clean numbered citations and append a readable "### References" Markdown
+ * section with resolved titles, clickable origin URLs (or filenames), and IDs.
+ * Used when saving chat responses to Studio notes so references are preserved
+ * and immediately readable inside NoteEditorDialog.
+ */
+export function formatReferencesForSavedNote(
+  text: string,
+  sources: ReferenceLookupItem[] = [],
+  notes: ReferenceLookupItem[] = [],
+  referencesLabel: string = 'References'
+): string {
+  const references = parseSourceReferences(text)
+  if (references.length === 0) {
+    return text
+  }
+
+  const lookup = new Map<string, ReferenceLookupItem>()
+  for (const item of [...sources, ...notes]) {
+    if (!item?.id) continue
+    lookup.set(item.id, item)
+    const bare = item.id.includes(':') ? item.id.split(':').slice(1).join(':') : item.id
+    if (bare && !lookup.has(bare)) {
+      lookup.set(bare, item)
+    }
+  }
+
+  const referenceMap = new Map<string, ReferenceData>()
+  let nextNumber = 1
+  for (const ref of references) {
+    const key = `${ref.type}:${ref.id}`
+    if (!referenceMap.has(key)) {
+      referenceMap.set(key, {
+        number: nextNumber++,
+        type: ref.type,
+        id: ref.id,
+      })
+    }
+  }
+
+  // Replace inline references from end to start so character offsets stay valid
+  let result = text
+  for (let i = references.length - 1; i >= 0; i--) {
+    const ref = references[i]
+    const key = `${ref.type}:${ref.id}`
+    const refData = referenceMap.get(key)!
+    const meta = lookup.get(key) || lookup.get(ref.id)
+    const url = meta?.url?.trim()
+
+    const refStart = ref.startIndex
+    const refEnd = ref.endIndex
+    const contextBefore = result.substring(Math.max(0, refStart - 2), refStart)
+    const contextAfter = result.substring(refEnd, Math.min(result.length, refEnd + 2))
+
+    let replaceStart = refStart
+    let replaceEnd = refEnd
+    if (contextBefore === '[[' && contextAfter.startsWith(']]')) {
+      replaceStart = refStart - 2
+      replaceEnd = refEnd + 2
+    } else if (contextBefore.endsWith('[') && contextAfter.startsWith(']')) {
+      replaceStart = refStart - 1
+      replaceEnd = refEnd + 1
+    }
+
+    const inlineCitation = url ? `[\\[${refData.number}\\]](${url})` : `**[${refData.number}]**`
+    result = result.substring(0, replaceStart) + inlineCitation + result.substring(replaceEnd)
+  }
+
+  const refLines: string[] = ['', '---', '', `### ${referencesLabel}`, '']
+  for (const [key, refData] of referenceMap) {
+    const meta = lookup.get(key) || lookup.get(refData.id)
+    const title = meta?.title?.trim() || key
+    const url = meta?.url?.trim()
+    const filePath = meta?.filePath?.trim()
+    const fileName = filePath ? filePath.split(/[/\\]/).pop() : undefined
+
+    if (url) {
+      refLines.push(`${refData.number}. **[${title}](${url})** (\`${key}\`)`)
+    } else if (fileName && fileName !== title) {
+      refLines.push(`${refData.number}. **${title}** — *${fileName}* (\`${key}\`)`)
+    } else {
+      refLines.push(`${refData.number}. **${title}** (\`${key}\`)`)
+    }
+  }
+
+  return result.trimEnd() + '\n' + refLines.join('\n')
 }
 
 /**
